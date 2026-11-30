@@ -1,0 +1,20 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Values.configMap.name }}
+data:
+  # Sourced by run-postgresql before the server starts, on every start.
+  # Reopens local-only access so the start hook can connect over the unix socket
+  # (the final pg_hba.conf only allows hostssl).
+  10-local-hba.sh: |
+    if [ -f "${PGDATA}/pg_hba.conf" ]; then
+      echo "local all all trust" > "${PGDATA}/pg_hba.conf"
+    fi
+  # Sourced by run-postgresql while the server listens on the unix socket only, on every start.
+  10-schema-and-hba.sh: |
+    psql -d "${POSTGRESQL_DATABASE}" -v ON_ERROR_STOP=1 \
+      -v schema="${POSTGRESQL_SCHEMA}" -v owner="${POSTGRESQL_USER}" <<'EOSQL'
+    CREATE SCHEMA IF NOT EXISTS :"schema" AUTHORIZATION :"owner";
+    EOSQL
+    cp /opt/pg-hba/pg_hba.conf "${PGDATA}/pg_hba.conf"
+    chmod 600 "${PGDATA}/pg_hba.conf"
