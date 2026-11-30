@@ -4,3 +4,243 @@ env:
       configMapKeyRef:
           name: social-retry-config
           key: NODE_ENV
+  - name: DB_HOST
+    valueFrom:
+      configMapKeyRef:
+          name: social-retry-config
+          key: DB_HOST
+  - name: DB_PORT
+    valueFrom:
+      configMapKeyRef:
+          name: social-retry-config
+          key: DB_PORT
+  - name: DB_NAME
+    valueFrom:
+      secretKeyRef:
+          name: postgresql
+          key: database-name
+  - name: DB_SCHEMA
+    valueFrom:
+      secretKeyRef:
+          name: postgresql
+          key: database-schema
+  - name: DB_USERNAME
+    valueFrom:
+      secretKeyRef:
+          name: postgresql
+          key: database-user
+  - name: DB_PASSWORD
+    valueFrom:
+      secretKeyRef:
+          name: postgresql
+          key: database-password
+  - name: DB_SYNCHRONIZE
+    valueFrom:
+      configMapKeyRef:
+          name: social-retry-config
+          key: DB_SYNCHRONIZE
+  - name: DB_RUN_MIGRATIONS
+    valueFrom:
+      configMapKeyRef:
+          name: social-retry-config
+          key: DB_RUN_MIGRATIONS
+  - name: DB_LOGGING
+    valueFrom:
+      configMapKeyRef:
+          name: social-retry-config
+          key: DB_LOGGING
+  - name: REDIS_HOST
+    valueFrom:
+      configMapKeyRef:
+          name: social-retry-config
+          key: REDIS_HOST
+  - name: REDIS_PORT
+    valueFrom:
+      configMapKeyRef:
+          name: social-retry-config
+          key: REDIS_PORT
+  - name: REDIS_USER
+    valueFrom:
+      secretKeyRef:
+          name: redis
+          key: retry-username
+  - name: REDIS_PASSWORD
+    valueFrom:
+      secretKeyRef:
+          name: redis
+          key: retry-password
+  - name: SIEBEL_RETRY_DELAY_MS
+    valueFrom:
+      configMapKeyRef:
+          name: social-retry-config
+          key: SIEBEL_RETRY_DELAY_MS
+  - name: SIEBEL_BACKOFF_DELAY_MS
+    valueFrom:
+      configMapKeyRef:
+          name: social-retry-config
+          key: SIEBEL_BACKOFF_DELAY_MS
+  - name: SIEBEL_ACCESS_TOKEN_URL
+    valueFrom:
+      configMapKeyRef:
+          name: social-retry-config
+          key: SIEBEL_ACCESS_TOKEN_URL
+  - name: SIEBEL_CLIENT_ID
+    valueFrom:
+      secretKeyRef:
+          name: social-retry
+          key: SIEBEL_CLIENT_ID
+  - name: SIEBEL_CLIENT_SECRET
+    valueFrom:
+      secretKeyRef:
+          name: social-retry
+          key: SIEBEL_CLIENT_SECRET
+  - name: DB_SSL
+    valueFrom:
+      configMapKeyRef:
+          name: social-retry-config
+          key: DB_SSL
+  - name: DB_SSL_REJECT_UNAUTH
+    valueFrom:
+      configMapKeyRef:
+          name: social-retry-config
+          key: DB_SSL_REJECT_UNAUTH
+  - name: DB_CA_CERT
+    valueFrom:
+      secretKeyRef:
+          name: mutual-authentication-mtls
+          key: QUEUE_CA_CERT
+  - name: DB_CLIENT_CERT
+    valueFrom:
+      secretKeyRef:
+          name: mutual-authentication-mtls
+          key: QUEUE_DB_CLIENT_CERT
+  - name: SIEBEL_UPSTREAM_URL
+    valueFrom:
+      configMapKeyRef:
+          name: social-retry-config
+          key: SIEBEL_UPSTREAM_URL
+  - name: DB_CLIENT_KEY
+    valueFrom:
+      secretKeyRef:
+          name: mutual-authentication-mtls
+          key: QUEUE_DB_CLIENT_KEY
+  - name: BODY_SIZE_LIMIT
+    valueFrom:
+      configMapKeyRef:
+          name: social-retry-config
+          key: BODY_SIZE_LIMIT
+  - name: SERVER_CERT
+    valueFrom:
+      secretKeyRef:
+          name: mutual-authentication-mtls
+          key: QUEUE_SERVER_CERT
+  - name: SERVER_KEY
+    valueFrom:
+      secretKeyRef:
+          name: mutual-authentication-mtls
+          key: QUEUE_SERVER_KEY
+  - name: MAIL_HOST
+    valueFrom:
+      configMapKeyRef:
+          name: social-retry-config
+          key: MAIL_HOST
+  - name: MAIL_PORT
+    valueFrom:
+      configMapKeyRef:
+          name: social-retry-config
+          key: MAIL_PORT
+  - name: MAIL_SECURE
+    valueFrom:
+      configMapKeyRef:
+          name: social-retry-config
+          key: MAIL_SECURE
+  - name: MAIL_AUTH
+    valueFrom:
+      configMapKeyRef:
+          name: social-retry-config
+          key: MAIL_AUTH
+  - name: MAIL_POOL_CONNECTION
+    valueFrom:
+      configMapKeyRef:
+          name: social-retry-config
+          key: MAIL_POOL_CONNECTION
+  - name: MAIL_USER
+    valueFrom:
+      secretKeyRef:
+          name: social-retry
+          key: MAIL_USER
+  - name: MAIL_PASSWORD
+    valueFrom:
+      secretKeyRef:
+          name: social-retry
+          key: MAIL_PASSWORD
+  - name: MAIL_SOURCE_SENDER_ADDRESS
+    valueFrom:
+      configMapKeyRef:
+          name: social-retry-config
+          key: MAIL_SOURCE_SENDER_ADDRESS
+  - name: MAIL_ADMIN_TARGET_ADDRESS
+    valueFrom:
+      configMapKeyRef:
+          name: social-retry-config
+          key: MAIL_ADMIN_TARGET_ADDRESS
+  - name: NATS_MAX_MESSAGES
+    valueFrom:
+      configMapKeyRef:
+          name: social-retry-config
+          key: NATS_MAX_MESSAGES
+  - name: NATS_SOURCE_FILTER
+    valueFrom:
+      secretKeyRef:
+          name: social-retry
+          key: NATS_SOURCE_FILTER
+  - name: NATS_NKEY_SEED_VALUE
+    valueFrom:
+      secretKeyRef:
+          name: social-retry
+          key: NATS_NKEY_SEED_VALUE
+  - name: NATS_STREAM_NAME
+    valueFrom:
+      secretKeyRef:
+          name: social-retry
+          key: NATS_STREAM_NAME
+  - name: NATS_HOST
+    valueFrom:
+      configMapKeyRef:
+          name: social-retry-config
+          key: NATS_HOST
+  - name: NATS_DURABLE_NAME
+    valueFrom:
+      configMapKeyRef:
+          name: social-retry-config
+          key: NATS_DURABLE_NAME
+  - name: NATS_RECONNECT_TIME_WAIT
+    valueFrom:
+      configMapKeyRef:
+          name: social-retry-config
+          key: NATS_RECONNECT_TIME_WAIT
+  - name: NATS_MAX_RECONNECT_ATTEMPTS
+    valueFrom:
+      configMapKeyRef:
+          name: social-retry-config
+          key: NATS_MAX_RECONNECT_ATTEMPTS
+  - name: NATS_POLLING_WAIT_MS
+    valueFrom:
+      configMapKeyRef:
+          name: social-retry-config
+          key: NATS_POLLING_WAIT_MS
+  - name: CHEFS_BASE_URL
+    valueFrom:
+      configMapKeyRef:
+          name: social-retry-config
+          key: CHEFS_BASE_URL
+  - name: CHEFS_GET_FORM_SUBMISSION_ENDPOINT
+    valueFrom:
+      configMapKeyRef:
+          name: social-retry-config
+          key: CHEFS_GET_FORM_SUBMISSION_ENDPOINT
+  - name: CHEFS_FORM_CONFIGS
+    valueFrom:
+      secretKeyRef:
+          name: social-retry
+          key: CHEFS_FORM_CONFIGS

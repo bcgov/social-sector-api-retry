@@ -1,0 +1,4 @@
+apiVersion: v2
+name: postgres-social-retry
+description: A Helm chart for PostgreSQL (with TLS) for the social retry app.
+version: 1.0.0

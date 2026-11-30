@@ -1,0 +1,139 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Values.deployment.name }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ .Values.deployment.name }}
+  strategy:
+    # The data volume is ReadWriteOnce and only one postgres may use it.
+    type: Recreate
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: {{ .Values.deployment.name }}
+    spec:
+      # No runAsUser/fsGroup: OpenShift's restricted SCC assigns them.
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: postgresql
+          image: {{ .Values.image.tag }}
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+          env:
+            - name: POSTGRESQL_DATABASE
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secret.name }}
+                  key: database-name
+            - name: POSTGRESQL_USER
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secret.name }}
+                  key: database-user
+            - name: POSTGRESQL_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secret.name }}
+                  key: database-password
+            - name: POSTGRESQL_SCHEMA
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secret.name }}
+                  key: database-schema
+            {{- if .Values.upgrade }}
+            - name: POSTGRESQL_UPGRADE
+              value: {{ .Values.upgrade | quote }}
+            {{- end }}
+          ports:
+            - containerPort: 5432
+              name: postgresql
+          startupProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -c
+                - pg_isready -q
+            periodSeconds: 10
+            failureThreshold: 30
+          livenessProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -c
+                - pg_isready -q
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          readinessProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -c
+                - pg_isready -q
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          resources: {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/pgsql/data
+            # Included by the image via postgresql-cfg/*.conf.
+            - name: tls-conf
+              mountPath: /opt/app-root/src/postgresql-cfg/tls.conf
+              subPath: tls.conf
+              readOnly: true
+            # Paths referenced by tls.conf.
+            - name: certs
+              mountPath: /opt/QUEUE_DB_SERVER_CERT
+              subPath: {{ .Values.secret.certKeys.serverCert }}
+              readOnly: true
+            - name: certs
+              mountPath: /opt/QUEUE_DB_SERVER_KEY
+              subPath: {{ .Values.secret.certKeys.serverKey }}
+              readOnly: true
+            - name: certs
+              mountPath: /opt/QUEUE_CA_CERT
+              subPath: {{ .Values.secret.certKeys.caCert }}
+              readOnly: true
+            - name: hba-conf
+              mountPath: /opt/pg-hba
+              readOnly: true
+            - name: scripts
+              mountPath: /opt/app-root/src/postgresql-pre-start/10-local-hba.sh
+              subPath: 10-local-hba.sh
+              readOnly: true
+            - name: scripts
+              mountPath: /opt/app-root/src/postgresql-start/10-schema-and-hba.sh
+              subPath: 10-schema-and-hba.sh
+              readOnly: true
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: {{ .Values.pvc.name }}
+        # Postgres rejects a root-owned key readable by more than owner+group (0640),
+        # and the pod reads it through the fsGroup assigned by OpenShift.
+        - name: tls-conf
+          secret:
+            secretName: {{ .Values.secret.tlsConfName }}
+            defaultMode: 0440
+        - name: certs
+          secret:
+            secretName: {{ .Values.secret.certsName }}
+            defaultMode: 0440
+        - name: hba-conf
+          secret:
+            secretName: {{ .Values.secret.hbaConfName }}
+            defaultMode: 0440
+        - name: scripts
+          configMap:
+            name: {{ .Values.configMap.name }}

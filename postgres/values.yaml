@@ -1,0 +1,43 @@
+deployment:
+  name: postgres-social-retry
+
+service:
+  name: postgres-social-retry-service
+
+# Existing claim holding the current data.
+pvc:
+  name: postgresql
+
+configMap:
+  name: postgres-social-retry-scripts
+
+# Red Hat sclorg image: supports arbitrary UIDs under the OpenShift restricted SCC.
+# In-place upgrades only work one step at a time: 15 -> 16 -> 18 (there is no 17 image).
+image:
+  tag: quay.io/sclorg/postgresql-16-c9s:latest
+
+# Set to "copy" for a single deploy when the image major version is newer than the data directory.
+upgrade: ""
+
+# Pre-existing secrets (not managed by this chart).
+secret:
+  # keys: database-name, database-user, database-password, database-schema
+  name: postgresql
+  # keys: tls.conf
+  tlsConfName: postgresql-conf
+  certsName: mutual-authentication-mtls
+  # key names inside the certs secret
+  certKeys:
+    serverCert: QUEUE_DB_SERVER_CERT
+    serverKey: QUEUE_DB_SERVER_KEY
+    caCert: QUEUE_CA_CERT
+  # keys: pg_hba.conf
+  hbaConfName: postgresql-hba-conf
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 256Mi
+  limits:
+    cpu: 500m
+    memory: 512Mi
