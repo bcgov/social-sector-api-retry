@@ -3,15 +3,39 @@ kind: ConfigMap
 metadata:
   name: {{ .Values.configMap.name }}
 data:
+  # Included by the image via postgresql-cfg/*.conf. Sends logs to stderr so they show in the
+  # pod console instead of files under $PGDATA/log.
+  logging.conf: |
+    logging_collector = off
+    log_destination = 'stderr'
   # Sourced by run-postgresql before the server starts, on every start.
   # Reopens local-only access so the start hook can connect over the unix socket
   # (the final pg_hba.conf only allows hostssl).
   10-local-hba.sh: |
+    # A pod that was killed uncleanly leaves postmaster.pid on the volume. In a new container the
+    # old PID is meaningless, and pg_ctl then reports a start that never happened.
+    # Safe because the single replica uses the Recreate strategy on a ReadWriteOnce volume.
+    rm -f "${PGDATA}/postmaster.pid"
     if [ -f "${PGDATA}/pg_hba.conf" ]; then
       echo "local all all trust" > "${PGDATA}/pg_hba.conf"
     fi
   # Sourced by run-postgresql while the server listens on the unix socket only, on every start.
   10-schema-and-hba.sh: |
+    # The image only creates POSTGRESQL_USER and POSTGRESQL_DATABASE when initialising an empty
+    # data directory, so an existing volume may not have them yet. The secret is the source of
+    # truth for the password.
+    psql -d postgres -v ON_ERROR_STOP=1 \
+      -v db="${POSTGRESQL_DATABASE}" -v owner="${POSTGRESQL_USER}" <<'EOSQL'
+    \getenv pw POSTGRESQL_PASSWORD
+    SELECT format('CREATE ROLE %I LOGIN', :'owner')
+    WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = :'owner')
+    \gexec
+    SELECT format('ALTER ROLE %I WITH LOGIN PASSWORD %L', :'owner', :'pw')
+    \gexec
+    SELECT format('CREATE DATABASE %I OWNER %I', :'db', :'owner')
+    WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = :'db')
+    \gexec
+    EOSQL
     psql -d "${POSTGRESQL_DATABASE}" -v ON_ERROR_STOP=1 \
       -v schema="${POSTGRESQL_SCHEMA}" -v owner="${POSTGRESQL_USER}" <<'EOSQL'
     CREATE SCHEMA IF NOT EXISTS :"schema" AUTHORIZATION :"owner";
