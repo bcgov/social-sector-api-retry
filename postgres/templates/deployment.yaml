@@ -109,6 +109,10 @@ spec:
               mountPath: /opt/pg-hba
               readOnly: true
             - name: scripts
+              mountPath: /opt/app-root/src/postgresql-cfg/logging.conf
+              subPath: logging.conf
+              readOnly: true
+            - name: scripts
               mountPath: /opt/app-root/src/postgresql-pre-start/10-local-hba.sh
               subPath: 10-local-hba.sh
               readOnly: true
