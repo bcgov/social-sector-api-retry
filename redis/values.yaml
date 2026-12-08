@@ -8,7 +8,7 @@ pvc:
   name: redis-social-retry-pvc
 
 image:
-  tag: docker.io/redis:8.2-alpine
+  tag: docker.io/redis:8.12-alpine
 
 secret:
   name: redis-retry-app-secret
