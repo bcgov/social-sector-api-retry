@@ -9,6 +9,8 @@ const upstreamDateFormatNoTime = 'MM/dd/yyyy';
 const uniformResponseParamName = 'uniformresponse';
 const trustedIdirHeaderName = 'X-ICM-TrustedUsername';
 const isApprovedForIngestionKey = 'isApprovedForIngestion';
+const attachmentFileFieldName = 'Attachment Id';
+const memoAttachmentParentFieldName = 'Memo Id';
 
 export {
   CONTENT_TYPE,
@@ -22,4 +24,6 @@ export {
   uniformResponseParamName,
   trustedIdirHeaderName,
   isApprovedForIngestionKey,
+  attachmentFileFieldName,
+  memoAttachmentParentFieldName,
 };

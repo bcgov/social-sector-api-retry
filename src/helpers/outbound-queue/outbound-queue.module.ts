@@ -13,6 +13,8 @@ import { TypeOrmModule } from '@nestjs/typeorm';
 import { UtilitiesModule } from '../utilities/utilities.module';
 import { UtilitiesService } from '../utilities/utilities.service';
 import { MailerService } from '../mailer/mailer.service';
+import { CdogsService } from '../../external-api/cdogs/cdogs.service';
+import { PdfAttachmentService } from '../pdf-attachment/pdf-attachment.service';
 
 @Module({
   imports: [
@@ -33,6 +35,8 @@ import { MailerService } from '../mailer/mailer.service';
     ConfigService,
     UtilitiesService,
     MailerService,
+    CdogsService,
+    PdfAttachmentService,
   ],
   exports: [OutboundQueueService, OutboundQueueWorker, BullModule],
 })

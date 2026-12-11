@@ -13,6 +13,7 @@ import { UtilitiesService } from '../utilities/utilities.service';
 import { ConfigService } from '@nestjs/config';
 import { UpstreamType } from '../../common/constants/enumerations';
 import { MailerService } from '../mailer/mailer.service';
+import { PdfAttachmentService } from '../pdf-attachment/pdf-attachment.service';
 
 /*
 	Notes about queue priority and blocking:
@@ -49,6 +50,7 @@ export class OutboundQueueWorker extends WorkerHost {
     private readonly utilitiesService: UtilitiesService,
     private readonly configService: ConfigService,
     private readonly mailerService: MailerService,
+    private readonly pdfAttachmentService: PdfAttachmentService,
   ) {
     super();
     this.queueDelay = this.configService.get<number>(
@@ -142,6 +144,12 @@ export class OutboundQueueWorker extends WorkerHost {
       // Update DB states and complete job
       await this.requestDBservice.remove(job.data.id);
       this.logger.log(`Completed upstream request with id '${job.data.id}'`);
+      // Best effort and never throws, so it can't fail or retry a job whose record already exists upstream.
+      // Done after the DB entry is removed so a slow or failing attachment can't cause a duplicate record.
+      await this.pdfAttachmentService.createFormPdfAttachment(
+        requestData,
+        response,
+      );
     }
   }
 

@@ -36,6 +36,10 @@ export default () => {
         clientId: process.env.SIEBEL_CLIENT_ID ?? ' ',
         clientSecret: process.env.SIEBEL_CLIENT_SECRET ?? ' ',
       },
+      attachments: {
+        endpoint: process.env.ATTACHMENTS_POST_ENDPOINT,
+        workspace: process.env.ATTACHMENTS_POST_WORKSPACE ?? undefined,
+      },
       queueOptions: {
         retryDelayMs:
           Number.parseInt(process.env.SIEBEL_RETRY_DELAY_MS) ?? 900000,
@@ -56,6 +60,13 @@ export default () => {
       pool: process.env.MAIL_POOL_CONNECTION === 'true',
       sender: process.env.MAIL_SOURCE_SENDER_ADDRESS,
       adminAddress: process.env.MAIL_ADMIN_TARGET_ADDRESS,
+    },
+    cdogs: {
+      templateDir: process.env.PDF_TEMPLATE_DIR ?? '/templates',
+      baseUrl: process.env.CDOGS_BASE_URL,
+      accessTokenUrl: process.env.CDOGS_ACCESS_TOKEN_URL,
+      clientId: process.env.CDOGS_CLIENT_ID,
+      clientSecret: process.env.CDOGS_CLIENT_SECRET,
     },
     nats: {
       filterSubjects: getFilterSubjects(formConfigs),

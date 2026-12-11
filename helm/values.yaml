@@ -18,6 +18,13 @@ tolerations: []
  
 affinity: {}
 
+# PVC holding CDOGS templates for PDF attachments, mounted read-only. Create it once from
+# helm/first-time-use-only/templates-pvc.yaml and copy template files into it.
+pdfTemplates:
+  enabled: true
+  pvcName: social-retry-templates-pvc
+  mountPath: /templates
+
 socialRetryAppEnv: '<set by CI/CD>'
 
 aps:

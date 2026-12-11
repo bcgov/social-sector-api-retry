@@ -26,4 +26,19 @@ spec:
               value: {{ .Values.socialRetryAppBuildLabel.version }}
             - name: SOCIAL_RETRY_APP_ENV
               value: {{ .Values.socialRetryAppEnv }}
+            {{- if .Values.pdfTemplates.enabled }}
+            - name: PDF_TEMPLATE_DIR
+              value: {{ .Values.pdfTemplates.mountPath }}
+          volumeMounts:
+            - name: pdf-templates
+              mountPath: {{ .Values.pdfTemplates.mountPath }}
+              readOnly: true
+            {{- end }}
+      {{- if .Values.pdfTemplates.enabled }}
+      volumes:
+        - name: pdf-templates
+          persistentVolumeClaim:
+            claimName: {{ .Values.pdfTemplates.pvcName }}
+            readOnly: true
+      {{- end }}
       restartPolicy: Always

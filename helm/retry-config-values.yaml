@@ -244,3 +244,39 @@ env:
       secretKeyRef:
           name: social-retry
           key: CHEFS_FORM_CONFIGS
+  - name: CDOGS_BASE_URL
+    valueFrom:
+      configMapKeyRef:
+          name: social-retry-config
+          key: CDOGS_BASE_URL
+          optional: true
+  - name: CDOGS_ACCESS_TOKEN_URL
+    valueFrom:
+      configMapKeyRef:
+          name: social-retry-config
+          key: CDOGS_ACCESS_TOKEN_URL
+          optional: true
+  - name: CDOGS_CLIENT_ID
+    valueFrom:
+      secretKeyRef:
+          name: social-retry
+          key: CDOGS_CLIENT_ID
+          optional: true
+  - name: CDOGS_CLIENT_SECRET
+    valueFrom:
+      secretKeyRef:
+          name: social-retry
+          key: CDOGS_CLIENT_SECRET
+          optional: true
+  - name: ATTACHMENTS_POST_ENDPOINT
+    valueFrom:
+      configMapKeyRef:
+          name: social-retry-config
+          key: ATTACHMENTS_POST_ENDPOINT
+          optional: true
+  - name: ATTACHMENTS_POST_WORKSPACE
+    valueFrom:
+      configMapKeyRef:
+          name: social-retry-config
+          key: ATTACHMENTS_POST_WORKSPACE
+          optional: true

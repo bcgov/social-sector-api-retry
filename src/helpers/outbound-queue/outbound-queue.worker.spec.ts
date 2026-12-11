@@ -17,12 +17,14 @@ import { JwtModule } from '@nestjs/jwt';
 import { DataSource } from 'typeorm';
 import { OutboundQueueService } from './outbound-queue.service';
 import { MailerService } from '../mailer/mailer.service';
+import { PdfAttachmentService } from '../pdf-attachment/pdf-attachment.service';
 
 describe('OutboundQueueWorker', () => {
   let outboundQueueWorker: OutboundQueueWorker;
   let utilitiesService: UtilitiesService;
   let requestDBService: RequestDBService;
   let requestPreparerService: RequestPreparerService;
+  let pdfAttachmentService: PdfAttachmentService;
   let queue;
 
   const mockQueue: any = {
@@ -78,6 +80,10 @@ describe('OutboundQueueWorker', () => {
             sendFail: jest.fn(),
           },
         },
+        {
+          provide: PdfAttachmentService,
+          useValue: { createFormPdfAttachment: jest.fn() },
+        },
       ],
       imports: [JwtModule.register({ global: true })],
     }).compile();
@@ -88,6 +94,8 @@ describe('OutboundQueueWorker', () => {
     requestPreparerService = module.get<RequestPreparerService>(
       RequestPreparerService,
     );
+    pdfAttachmentService =
+      module.get<PdfAttachmentService>(PdfAttachmentService);
     queue = module.get(getQueueToken('outbound'));
     jest.useFakeTimers();
   });
@@ -163,6 +171,28 @@ describe('OutboundQueueWorker', () => {
       expect(dbRemoveSpy).toHaveBeenCalledWith(job.data.id);
       expect(requestSpy).toHaveBeenCalledTimes(1);
       expect(requestSpy).toHaveBeenCalledWith(req);
+      expect(pdfAttachmentService.createFormPdfAttachment).toHaveBeenCalledWith(
+        req,
+        { status: 200 },
+      );
+    });
+
+    it('should not attempt a PDF attachment when the upstream request fails', async () => {
+      const job = mock<Job>({
+        id: 'jobId',
+        name: 'siebel',
+        data: { id: 'dbId' },
+      });
+      jest
+        .spyOn(requestDBService, 'findOne')
+        .mockResolvedValueOnce(Object.assign(new Request(), {}));
+      jest
+        .spyOn(requestPreparerService, 'sendOutboundSiebelRequest')
+        .mockResolvedValueOnce({ status: 400 } as AxiosResponse);
+      await outboundQueueWorker.processSiebel(job as unknown as Job);
+      expect(
+        pdfAttachmentService.createFormPdfAttachment,
+      ).not.toHaveBeenCalled();
     });
 
     it('should process job on upstream non 503', async () => {

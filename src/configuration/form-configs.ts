@@ -1,5 +1,28 @@
 import { Logger } from '@nestjs/common';
 
+/**
+ * Optional per-form settings for generating a PDF of the form submission with CDOGS and attaching
+ * it to the record created in Siebel. Generation is best effort and never fails the request.
+ */
+export interface PdfAttachmentConfig {
+  /** CDOGS (Carbone) template file, relative to the template directory (PDF_TEMPLATE_DIR, a mounted PVC) */
+  templatePath: string;
+  /** Template file type (e.g. docx); defaults to the extension of templatePath */
+  templateFileType?: string;
+  /** Attachment name, without extension; defaults to 'Form Submission <confirmationId>' */
+  fileName?: string;
+  /** Siebel attachment 'Category'; defaults to 'Documentation' */
+  category?: string;
+  /** Siebel attachment 'Form Description' */
+  formDescription?: string;
+  /** Siebel attachment 'Status'; defaults to 'Profiled' */
+  status?: string;
+  /** Siebel attachment 'Template' */
+  template?: string;
+  /** Siebel field linking the attachment to its parent record; defaults to 'Memo Id' */
+  parentIdFieldName?: string;
+}
+
 export interface FormConfig {
   formId: string;
   events: Array<string>;
@@ -8,6 +31,7 @@ export interface FormConfig {
   apiKey: string;
   httpMethod: string;
   workspace?: string;
+  pdfAttachment?: PdfAttachmentConfig;
 }
 
 export const natsSubmissionSubjectPrefix = 'PUBLIC.forms.submission';
