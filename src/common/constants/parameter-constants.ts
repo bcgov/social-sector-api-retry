@@ -5,6 +5,7 @@ const emailMax = 300;
 const idirMax = 100;
 const nameMax = 150;
 const chefsRetryWaitSeconds = 60;
+const databaseRetryWaitSeconds = 300;
 const upstreamDateFormatNoTime = 'MM/dd/yyyy';
 const uniformResponseParamName = 'uniformresponse';
 const trustedIdirHeaderName = 'X-ICM-TrustedUsername';
@@ -18,6 +19,7 @@ export {
   idirMax,
   nameMax,
   chefsRetryWaitSeconds,
+  databaseRetryWaitSeconds,
   upstreamDateFormatNoTime,
   uniformResponseParamName,
   trustedIdirHeaderName,

@@ -1,13 +1,14 @@
 import { InjectQueue } from '@nestjs/bullmq';
-import { Injectable, OnApplicationBootstrap } from '@nestjs/common';
+import { Injectable } from '@nestjs/common';
 import { Queue } from 'bullmq';
 import { Request } from '../../db/entities/request.entity';
 import { ConfigService } from '@nestjs/config';
 import { UpstreamType } from '../../common/constants/enumerations';
 
 @Injectable()
-export class OutboundQueueService implements OnApplicationBootstrap {
+export class OutboundQueueService {
   backoffDelay: number;
+  maxAttempts: number;
   constructor(
     @InjectQueue('outbound') private readonly outboundQueue: Queue,
     private readonly configService: ConfigService,
@@ -15,10 +16,9 @@ export class OutboundQueueService implements OnApplicationBootstrap {
     this.backoffDelay = this.configService.get<number>(
       'siebel.queueOptions.backoffDelayMs',
     );
-  }
-
-  async onApplicationBootstrap() {
-    await this.resumeOutboundQueue(); // restart queue if paused
+    this.maxAttempts = this.configService.get<number>(
+      'siebel.queueOptions.maxAttempts',
+    );
   }
 
   async addRequestToTypeQueue(req: Partial<Request>) {
@@ -33,12 +33,13 @@ export class OutboundQueueService implements OnApplicationBootstrap {
 
   async addSiebelRequest(id: string, req: Partial<Request>) {
     await this.outboundQueue.add(UpstreamType.Siebel, req, {
-      attempts: Number.MAX_SAFE_INTEGER,
+      // Only unexpected errors use attempts; an unreachable Siebel rate limits the queue instead
+      attempts: this.maxAttempts,
       backoff: { type: 'fixed', delay: this.backoffDelay },
-      // this is so the lock on the blocking job can expire if there is an unexpected shutdown
       jobId: id,
       removeOnComplete: true,
-      priority: 10000, // lower priority than blocking jobs
+      // a failed job would otherwise keep its jobId and make re-adding the same request a no-op
+      removeOnFail: true,
     });
   }
 

@@ -10,13 +10,14 @@ import { Request } from '../../db/entities/request.entity';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import { RequestDBService } from '../../db/request.service';
 import { UtilitiesService } from '../utilities/utilities.service';
-import { Job, UnrecoverableError } from 'bullmq';
+import { Job, UnrecoverableError, Worker } from 'bullmq';
 import { mock } from '@suites/doubles.jest';
 import { AxiosError, AxiosRequestHeaders, AxiosResponse } from 'axios';
 import { JwtModule } from '@nestjs/jwt';
 import { DataSource } from 'typeorm';
 import { InboundQueueService } from './inbound-queue.service';
 import { MailerService } from '../mailer/mailer.service';
+import { DatabaseOutageService } from '../database-outage/database-outage.service';
 import {
   HttpMethod,
   MessageClass,
@@ -25,6 +26,7 @@ import {
 } from '../../common/constants/enumerations';
 import { OutboundQueueService } from '../outbound-queue/outbound-queue.service';
 import {
+  chefsRetryWaitSeconds,
   CONTENT_TYPE,
   trustedIdirHeaderName,
   uniformResponseParamName,
@@ -45,6 +47,11 @@ describe('InboundQueueWorker', () => {
     process: jest.fn(),
     pause: jest.fn(),
     resume: jest.fn(),
+    rateLimit: jest.fn(),
+    client: Promise.resolve({
+      set: jest.fn().mockResolvedValue('OK'),
+      expire: jest.fn(),
+    }),
   };
 
   const dynamicWebhookBody = {
@@ -118,6 +125,7 @@ describe('InboundQueueWorker', () => {
   beforeEach(async () => {
     const module: TestingModule = await Test.createTestingModule({
       providers: [
+        DatabaseOutageService,
         InboundQueueWorker,
         InboundQueueService,
         OutboundQueueService,
@@ -212,6 +220,25 @@ describe('InboundQueueWorker', () => {
         .mockResolvedValueOnce(undefined);
       await inboundQueueWorker.process(job as unknown as Job);
       expect(processSubmissionSpy).toHaveBeenCalledTimes(1);
+    });
+
+    it('should block the queue and alert the admin on a database connection error', async () => {
+      const job = mock<Job>({
+        id: 'jobId',
+        name: `${MessageClass.Submission}-${MessageType.Created}`,
+      });
+      jest
+        .spyOn(inboundQueueWorker, 'processFormSubmission')
+        .mockRejectedValueOnce(new Error('Connection terminated unexpectedly'));
+      const rateLimitSpy = jest
+        .spyOn(queue, 'rateLimit')
+        .mockImplementationOnce(async () => {});
+      const alertSpy = jest.spyOn(mailerService, 'sendAdminAlert');
+      await expect(
+        inboundQueueWorker.process(job as unknown as Job),
+      ).rejects.toHaveProperty('name', Worker.RateLimitError().name);
+      expect(rateLimitSpy).toHaveBeenCalledWith(300000);
+      expect(alertSpy).toHaveBeenCalledTimes(1);
     });
 
     it('should throw error on invalid job type', async () => {
@@ -809,7 +836,7 @@ describe('InboundQueueWorker', () => {
     });
 
     it.each([[{}], [{ 'retry-after': '13' }]])(
-      'should pause queue on upstream 429 without persisting anything',
+      'should rate limit queue on upstream 429 without persisting anything',
       async (headers) => {
         const job = mock<Job>({
           id: 'formId',
@@ -838,23 +865,57 @@ describe('InboundQueueWorker', () => {
               },
             );
           });
-        const pauseSpy = jest
-          .spyOn(queue, 'pause')
-          .mockImplementationOnce(async () => {});
-        const resumeSpy = jest
-          .spyOn(queue, 'resume')
+        const rateLimitSpy = jest
+          .spyOn(queue, 'rateLimit')
           .mockImplementationOnce(async () => {});
         await expect(
           inboundQueueWorker.processFormSubmission(job as unknown as Job),
-        ).rejects.toThrow();
+        ).rejects.toHaveProperty('name', Worker.RateLimitError().name);
         expect(requestSpy).toHaveBeenCalledTimes(1);
         expect(requestSpy).toHaveBeenCalledWith({ param: 'value' });
         // nothing is persisted before the submission is successfully fetched and approved
         expect(dbFindSpy).toHaveBeenCalledTimes(0);
         expect(dbCreateSpy).toHaveBeenCalledTimes(0);
-        expect(pauseSpy).toHaveBeenCalledTimes(1);
-        jest.advanceTimersToNextTimer();
-        expect(resumeSpy).toHaveBeenCalledTimes(1);
+        expect(rateLimitSpy).toHaveBeenCalledTimes(1);
+        expect(rateLimitSpy).toHaveBeenCalledWith(
+          headers['retry-after'] ? 13000 : chefsRetryWaitSeconds * 1000,
+        );
+      },
+    );
+
+    it.each([[503], [502], [504], [undefined]])(
+      'should rate limit queue when CHEFS is unavailable (status %s)',
+      async (status) => {
+        const job = mock<Job>({ id: 'formId', name: 'siebel' });
+        job.data = { param: 'value' };
+        const dbCreateSpy = jest.spyOn(requestDBService, 'createWebhookEntry');
+        jest
+          .spyOn(requestPreparerService, 'getFormSubmissionPayload')
+          .mockImplementationOnce(async () => {
+            throw new AxiosError(
+              'Unavailable',
+              undefined,
+              undefined,
+              undefined,
+              status
+                ? {
+                    status,
+                    statusText: 'Unavailable',
+                    data: {},
+                    headers: {},
+                    config: { headers: {} as AxiosRequestHeaders },
+                  }
+                : undefined,
+            );
+          });
+        const rateLimitSpy = jest
+          .spyOn(queue, 'rateLimit')
+          .mockImplementationOnce(async () => {});
+        await expect(
+          inboundQueueWorker.processFormSubmission(job as unknown as Job),
+        ).rejects.toHaveProperty('name', Worker.RateLimitError().name);
+        expect(rateLimitSpy).toHaveBeenCalledWith(chefsRetryWaitSeconds * 1000);
+        expect(dbCreateSpy).toHaveBeenCalledTimes(0);
       },
     );
 
@@ -880,9 +941,11 @@ describe('InboundQueueWorker', () => {
             config: { headers: {} as AxiosRequestHeaders },
           });
         });
+      const rateLimitSpy = jest.spyOn(queue, 'rateLimit');
       await expect(
         inboundQueueWorker.processFormSubmission(job as unknown as Job),
-      ).rejects.toThrow();
+      ).rejects.toHaveProperty('name', 'AxiosError');
+      expect(rateLimitSpy).not.toHaveBeenCalled();
       expect(requestSpy).toHaveBeenCalledTimes(1);
       expect(requestSpy).toHaveBeenCalledWith({ param: 'value' });
       expect(dbFindSpy).toHaveBeenCalledTimes(0);

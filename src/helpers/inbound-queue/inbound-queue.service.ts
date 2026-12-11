@@ -1,19 +1,15 @@
 import { InjectQueue } from '@nestjs/bullmq';
-import { Injectable, Logger, OnApplicationBootstrap } from '@nestjs/common';
+import { Injectable, Logger } from '@nestjs/common';
 import { Queue } from 'bullmq';
 
 import { MessageClass, MessageType } from '../../common/constants/enumerations';
 import { JsMsg, JSONCodec } from 'nats.ws';
 
 @Injectable()
-export class InboundQueueService implements OnApplicationBootstrap {
+export class InboundQueueService {
   private readonly logger = new Logger(InboundQueueService.name);
 
   constructor(@InjectQueue('inbound') private readonly inboundQueue: Queue) {}
-
-  async onApplicationBootstrap() {
-    await this.resumeInboundQueue(); // restart queue if paused
-  }
 
   async addMessageToInboundQueue(message: JsMsg) {
     const data = JSONCodec().decode(message.data) as object;

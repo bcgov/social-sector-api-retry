@@ -5,50 +5,45 @@ import {
   WorkerHost,
 } from '@nestjs/bullmq';
 import { Logger } from '@nestjs/common';
-import { Job, Queue } from 'bullmq';
+import { Job, Queue, UnrecoverableError, Worker } from 'bullmq';
 import { RequestPreparerService } from '../../external-api/request-preparer/request-preparer.service';
 import { RequestDBService } from '../../db/request.service';
-import { isAxiosError } from 'axios';
-import { UtilitiesService } from '../utilities/utilities.service';
+import { HttpStatusCode, isAxiosError } from 'axios';
 import { ConfigService } from '@nestjs/config';
 import { UpstreamType } from '../../common/constants/enumerations';
 import { MailerService } from '../mailer/mailer.service';
+import { isDatabaseConnectionError } from '../utilities/database-errors';
+import { DatabaseOutageService } from '../database-outage/database-outage.service';
 
 /*
-	Notes about queue priority and blocking:
-	There are 3 job priorities used for this queue, with 1 being the highest priority
-	1 - Blocking job (pauses and resumes the queue when processed)
-	2 - The job that triggered the block (to ensure it is retried first)
-	10000 - Standard priority (any job when it is first added to the queue)
-
-	The blocking job is created whenever the onFailed event is triggered. The function onFailed creates the blocking job
-	with highest priority, and schedules the job that triggered the event to priority 2, so that it is processed immediately
-	following that job.
-
-	When processed, the blocking job pauses the queue centrally (for all workers), then uses setTimeout to wait to
-	resume the queue. Note that this job is deduplicated: that is, there can only be one of this job at a time. This avoids
-	edge case scenarios in which a job is picked up while waiting for the onFailed event to trigger, which would cause multiple
-	workers to attempt to pause and resume the queue at different times. Additionally, each standard job is created with a
-	backoff. This is to address the edge case scenario in which the pod processing the blocking job were to go down before its
-	lock on the job expired. In this case, restarting the pod would resume the queue using onApplicationBootstrap in the
-	OutboundQueueService. This would restart the queue, but it would assume that the blocking job was being handled by another pod
-	due to the lock not being expired. This would cause the next job in the queue to be picked up, which if it failed, would attempt
-	to create another blocking job. Due to dedupilcation this would fail, but it would succesfully set itself to priority 2.
-	It would then be reprocessed, fail again, and repeat the same process until the lock expired. By setting a backoff, we limit the
-	number of times this can occur before the lock expires.
+	When Siebel is unreachable (connection error, 502, 503 or 504) the queue is rate limited for
+	retryDelayMs using BullMQ's manual rate limit (queue.rateLimit + Worker.RateLimitError). The limit is a Redis key with
+	a TTL, so it applies to all workers and pods, expires on its own (nothing is left paused if a pod dies), and the job
+	that hit it is returned to the queue without consuming an attempt.
+	The worker needs a limiter option for BullMQ to honour the key; the values are deliberately high so that no
+	throttling happens besides the manual limit.
+	If the database cannot be reached the queue is blocked the same way and the admin is alerted once per outage
+	(see DatabaseOutageService).
+	Any other unexpected error fails the job normally. Once its attempts are exhausted the job is removed from the queue,
+	the DB entry is preserved and the admin is alerted.
 */
 
-@Processor('outbound')
+@Processor('outbound', { limiter: { max: 1_000_000, duration: 1000 } })
 export class OutboundQueueWorker extends WorkerHost {
   queueDelay: number;
+  private readonly unavailableStatuses: number[] = [
+    HttpStatusCode.BadGateway,
+    HttpStatusCode.ServiceUnavailable,
+    HttpStatusCode.GatewayTimeout,
+  ];
 
   constructor(
     private readonly requestPreparerService: RequestPreparerService,
     private readonly requestDBservice: RequestDBService,
     @InjectQueue('outbound') private readonly outboundQueue: Queue,
-    private readonly utilitiesService: UtilitiesService,
     private readonly configService: ConfigService,
     private readonly mailerService: MailerService,
+    private readonly databaseOutageService: DatabaseOutageService,
   ) {
     super();
     this.queueDelay = this.configService.get<number>(
@@ -60,13 +55,17 @@ export class OutboundQueueWorker extends WorkerHost {
   async process(job: Job<any, any, string>): Promise<any> {
     switch (job.name) {
       case UpstreamType.Siebel:
-        await this.processSiebel(job);
-        return;
-      case 'siebelBlockDelay':
-        await this.outboundQueue.pause();
-        await this.utilitiesService.sleep(this.queueDelay);
-        await this.outboundQueue.resume();
-        // Note: if the pod initiating the pause fails, any node restart will resume the queue
+        try {
+          await this.processSiebel(job);
+        } catch (error) {
+          if (isDatabaseConnectionError(error)) {
+            await this.databaseOutageService.blockQueue(
+              this.outboundQueue,
+              error,
+            );
+          }
+          throw error;
+        }
         return;
       default:
         throw new Error(`No processor defined for job with name: ${job.name}`);
@@ -76,52 +75,70 @@ export class OutboundQueueWorker extends WorkerHost {
   async processSiebel(job: Job<any, any, string>) {
     // Fetch request information
     const requestData = await this.requestDBservice.findOne(job.data.id);
-    // Try upstream request
-    let statusCode,
-      response,
+    // Set once Siebel has accepted the request, so a retry never sends it again
+    const siebelResult: { status: number; data: string | object } | undefined =
+      job.data.siebelResult;
+    if (siebelResult && !requestData) {
+      this.logger.log(
+        `Upstream request with id '${job.data.id}' was already sent and removed, nothing to do`,
+      );
+      return;
+    }
+    let statusCode = siebelResult?.status,
+      responseData = siebelResult?.data,
       errorMessage = ``;
-    try {
-      response =
-        await this.requestPreparerService.sendOutboundSiebelRequest(
-          requestData,
-        );
-    } catch (error) {
-      if (isAxiosError(error)) {
-        // error.status is not always set; fall back to error.response.status
-        const axiosStatus = error.status ?? error.response?.status;
-        if (!axiosStatus) {
-          this.logger.error(
-            `Upstream request failed to connect with message: ${error.message}`,
+    if (siebelResult) {
+      this.logger.log(
+        `Upstream request with id '${job.data.id}' was already sent, skipping to completion`,
+      );
+    } else {
+      // Try upstream request
+      let response;
+      try {
+        response =
+          await this.requestPreparerService.sendOutboundSiebelRequest(
+            requestData,
           );
-          // network / connection error
-          throw error; // moves to failed state for retry
-        } else if (axiosStatus === 503) {
-          this.logger.error(
-            `Upstream request status 503, failed with message: ${error.message}`,
-          );
-          //service unavailable
-          throw error; // moves to failed state for retry
+      } catch (error) {
+        if (isAxiosError(error)) {
+          // error.status is not always set; fall back to error.response.status
+          const axiosStatus = error.status ?? error.response?.status;
+          if (!axiosStatus) {
+            this.logger.error(
+              `Upstream request failed to connect with message: ${error.message}`,
+            );
+            // network / connection error
+            await this.blockQueue();
+          } else if (this.unavailableStatuses.includes(axiosStatus)) {
+            this.logger.error(
+              `Upstream request status ${axiosStatus}, failed with message: ${error.message}`,
+            );
+            // bad gateway, service unavailable or gateway timeout
+            await this.blockQueue();
+          }
+          statusCode = axiosStatus;
+          errorMessage = error.message;
+          this.logger.error({
+            msg: error.message,
+            errorDetails: error.response?.data,
+            stack: error.stack,
+            cause: error.cause,
+          });
+        } else {
+          // Not an upstream availability problem (e.g. bad data or form setup); uses an attempt
+          this.logger.error(error);
+          throw error;
         }
-        statusCode = axiosStatus;
-        errorMessage = error.message;
-        this.logger.error({
-          msg: error.message,
-          errorDetails: error.response?.data,
-          stack: error.stack,
-          cause: error.cause,
-        });
-      } else {
-        this.logger.error(error);
-        throw error;
       }
+      if (!statusCode) {
+        statusCode = response.status;
+        responseData = response.data;
+      }
+      // TODO: Remove before any prod release
+      console.log(`Status: ${response?.status}`);
+      console.log('Response data:');
+      console.log(response?.data);
     }
-    if (!statusCode) {
-      statusCode = response.status;
-    }
-    // TODO: Remove before any prod release
-    console.log(`Status: ${response?.status}`);
-    console.log('Response data:');
-    console.log(response?.data);
     // Else, email result and succeed job (regardless of email success)
     if (statusCode >= 300) {
       await this.mailerService.sendFail(
@@ -134,35 +151,66 @@ export class OutboundQueueWorker extends WorkerHost {
         `Upstream request with id '${job.data.id}' had error with status ${statusCode.toString()}, preserving DB entry`,
       );
     } else {
+      if (!siebelResult) {
+        await this.recordSiebelSuccess(job, statusCode, responseData);
+      }
+      // Remove before emailing: if removal fails the retry skips the upstream request and
+      // repeats only the removal, and the success email is sent exactly once
+      await this.requestDBservice.remove(job.data.id);
       await this.mailerService.sendSuccess(
         requestData.email,
         requestData.id,
-        response?.data ?? 'unknown',
+        responseData ?? 'unknown',
       );
-      // Update DB states and complete job
-      await this.requestDBservice.remove(job.data.id);
       this.logger.log(`Completed upstream request with id '${job.data.id}'`);
     }
   }
 
-  @OnWorkerEvent('failed')
-  async onFailed(job: Job<any, any, string>) {
-    await this.outboundQueue.add(
-      'siebelBlockDelay',
-      {},
-      {
-        attempts: Number.MAX_SAFE_INTEGER,
-        priority: 1, // Highest priority
-        jobId: 'blockQueue',
-        removeOnComplete: true,
-        deduplication: { id: 'blockQueue', ttl: this.queueDelay },
-      },
-    );
-    this.logger.error(
-      `Job with id '${job.id}' failed. Blocking queue for ${this.queueDelay} milliseconds.`,
-    );
+  // Persists the upstream result on the job so retries after this point don't resend the request
+  private async recordSiebelSuccess(
+    job: Job<any, any, string>,
+    status: number,
+    data: string | object,
+  ) {
+    try {
+      await job.updateData({ ...job.data, siebelResult: { status, data } });
+    } catch (error) {
+      this.logger.error(
+        `Failed to record the upstream result for request '${job.data.id}'; a retry may resend it: ${error}`,
+      );
+    }
+  }
 
-    // Reprioritize failed job so it goes just below blocking jobs
-    await job.changePriority({ priority: 2 });
+  // Rate limits the queue for all workers and returns the current job to the queue without consuming an attempt
+  private async blockQueue(): Promise<never> {
+    this.logger.error(`Blocking queue for ${this.queueDelay} milliseconds.`);
+    await this.outboundQueue.rateLimit(this.queueDelay);
+    throw Worker.RateLimitError();
+  }
+
+  @OnWorkerEvent('failed')
+  async onFailed(job: Job<any, any, string>, error: Error) {
+    const attemptsMade = job.attemptsMade;
+    const maxAttempts = job.opts?.attempts ?? 1;
+    const isPermanentFailure =
+      attemptsMade >= maxAttempts || error instanceof UnrecoverableError;
+    if (!isPermanentFailure) {
+      this.logger.error(
+        `Outbound job with id '${job.id}' failed on attempt ${attemptsMade} of ${maxAttempts} and will be retried. Failure reason: ${error?.message}`,
+        error?.stack,
+      );
+      return;
+    }
+    this.logger.error(
+      `Outbound job with id '${job.id}' permanently failed after ${attemptsMade} attempt(s) and will not be retried automatically. The DB entry is preserved. Failure reason: ${error?.message}`,
+      error?.stack,
+    );
+    // Best-effort notification only: sendAdminAlert never throws
+    await this.mailerService.sendAdminAlert(
+      `Retry Mechanism Alert: Outbound job permanently failed`,
+      `Outbound job with request id '${job.id}' permanently failed after ${attemptsMade} attempt(s) and will not be retried automatically.\n` +
+        `The request is still in the DB and can be re-queued once the cause is fixed.\n` +
+        `Failure reason: ${error?.message}`,
+    );
   }
 }

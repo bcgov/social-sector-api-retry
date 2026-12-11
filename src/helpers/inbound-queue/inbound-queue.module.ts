@@ -11,6 +11,7 @@ import { HttpModule } from '@nestjs/axios';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { UtilitiesService } from '../utilities/utilities.service';
 import { MailerService } from '../mailer/mailer.service';
+import { DatabaseOutageService } from '../database-outage/database-outage.service';
 import { OutboundQueueModule } from '../outbound-queue/outbound-queue.module';
 
 @Module({
@@ -30,6 +31,7 @@ import { OutboundQueueModule } from '../outbound-queue/outbound-queue.module';
     RequestDBService,
     UtilitiesService,
     MailerService,
+    DatabaseOutageService,
     TokenRefresherService,
   ],
   exports: [BullModule, InboundQueueService, InboundQueueWorker],

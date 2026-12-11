@@ -5,7 +5,7 @@ import {
   WorkerHost,
 } from '@nestjs/bullmq';
 import { BadRequestException, Logger } from '@nestjs/common';
-import { Job, Queue, UnrecoverableError } from 'bullmq';
+import { Job, Queue, UnrecoverableError, Worker } from 'bullmq';
 import { RequestPreparerService } from '../../external-api/request-preparer/request-preparer.service';
 import { RequestDBService } from '../../db/request.service';
 import { isAxiosError, HttpStatusCode } from 'axios';
@@ -27,8 +27,10 @@ import {
   uniformResponseParamName,
 } from '../../common/constants/parameter-constants';
 import util from 'node:util';
+import { isDatabaseConnectionError } from '../utilities/database-errors';
+import { DatabaseOutageService } from '../database-outage/database-outage.service';
 
-@Processor('inbound')
+@Processor('inbound', { limiter: { max: 1_000_000, duration: 1000 } })
 export class InboundQueueWorker extends WorkerHost {
   formSubmissionJobName: string;
   formSubmissionUpdatedJobName: string;
@@ -40,6 +42,7 @@ export class InboundQueueWorker extends WorkerHost {
     @InjectQueue('inbound') private readonly inboundQueue: Queue,
     private readonly configService: ConfigService,
     private readonly mailerService: MailerService,
+    private readonly databaseOutageService: DatabaseOutageService,
   ) {
     super();
     this.formSubmissionJobName = `${MessageClass.Submission}-${MessageType.Created}`;
@@ -54,7 +57,17 @@ export class InboundQueueWorker extends WorkerHost {
     switch (job.name) {
       case this.formSubmissionJobName:
       case this.formSubmissionUpdatedJobName:
-        await this.processFormSubmission(job);
+        try {
+          await this.processFormSubmission(job);
+        } catch (error) {
+          if (isDatabaseConnectionError(error)) {
+            await this.databaseOutageService.blockQueue(
+              this.inboundQueue,
+              error,
+            );
+          }
+          throw error;
+        }
         return;
       default:
         throw new Error(`No processor defined for job with name: ${job.name}`);
@@ -554,18 +567,18 @@ export class InboundQueueWorker extends WorkerHost {
       if (isAxiosError(error)) {
         // error.status is not always set; fall back to error.response.status
         const axiosStatus = error.status ?? error.response?.status;
-        // Temporarily pause queue if rate limited
-        if (axiosStatus === HttpStatusCode.TooManyRequests) {
-          const retryAfter = error.response.headers[`retry-after`]
-            ? Number.parseInt(error.response.headers[`retry-after`])
-            : chefsRetryWaitSeconds;
+        // Rate limit the queue (for all workers) while CHEFS is rate limiting or unavailable
+        // (connection error, 502, 503, 504)
+        const retryAfterSeconds = this.getChefsBlockSeconds(
+          axiosStatus,
+          error.response?.headers?.[`retry-after`],
+        );
+        if (retryAfterSeconds) {
           this.logger.error(
-            `Rate limited, pausing queue for ${retryAfter} seconds...`,
+            `CHEFS request failed (${axiosStatus ?? error.message}), blocking queue for ${retryAfterSeconds} seconds...`,
           );
-          setTimeout(async () => {
-            await this.inboundQueue.resume();
-          }, retryAfter * 1000);
-          await this.inboundQueue.pause();
+          await this.inboundQueue.rateLimit(retryAfterSeconds * 1000);
+          throw Worker.RateLimitError(); // return to queue without consuming an attempt
         }
         throw error; // return to queue
       } else {
@@ -618,6 +631,9 @@ export class InboundQueueWorker extends WorkerHost {
       );
     } catch (error) {
       this.logger.error(error);
+      if (isDatabaseConnectionError(error)) {
+        throw error; // handled in process(), which blocks the queue
+      }
       throw new BadRequestException([dbUpdateError]);
     }
 
@@ -627,6 +643,25 @@ export class InboundQueueWorker extends WorkerHost {
       response.data['submission']['confirmationId'],
     );
     this.logger.log(`Grabbed form data for request with id '${result.id}'`);
+  }
+
+  // Returns how long to block the queue for, or undefined if the error should not block it
+  private getChefsBlockSeconds(
+    status: number | undefined,
+    retryAfterHeader: unknown,
+  ): number | undefined {
+    if (status === HttpStatusCode.TooManyRequests) {
+      return Number.parseInt(String(retryAfterHeader)) || chefsRetryWaitSeconds;
+    }
+    const unavailableStatuses: number[] = [
+      HttpStatusCode.BadGateway,
+      HttpStatusCode.ServiceUnavailable,
+      HttpStatusCode.GatewayTimeout,
+    ];
+    if (!status || unavailableStatuses.includes(status)) {
+      return chefsRetryWaitSeconds;
+    }
+    return undefined;
   }
 
   /**

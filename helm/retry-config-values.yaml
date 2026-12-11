@@ -79,6 +79,12 @@ env:
       configMapKeyRef:
           name: social-retry-config
           key: SIEBEL_BACKOFF_DELAY_MS
+  - name: SIEBEL_MAX_ATTEMPTS
+    valueFrom:
+      configMapKeyRef:
+          name: social-retry-config
+          key: SIEBEL_MAX_ATTEMPTS
+          optional: true
   - name: SIEBEL_ACCESS_TOKEN_URL
     valueFrom:
       configMapKeyRef:
