@@ -48,7 +48,7 @@ describe('NatsService', () => {
       );
       await service.startConnect();
       expect(add).toHaveBeenCalledWith(
-        expect.anything(),
+        service['streamName'],
         expect.objectContaining({
           ack_policy: 'explicit',
           durable_name: service['durableName'],
