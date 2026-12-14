@@ -16,6 +16,7 @@ import { AxiosError, AxiosRequestHeaders, AxiosResponse } from 'axios';
 import { JwtModule } from '@nestjs/jwt';
 import { DataSource } from 'typeorm';
 import { InboundQueueService } from './inbound-queue.service';
+import { NatsService } from '../nats/nats.service';
 import { MailerService } from '../mailer/mailer.service';
 import { DatabaseOutageService } from '../database-outage/database-outage.service';
 import {
@@ -128,6 +129,7 @@ describe('InboundQueueWorker', () => {
         DatabaseOutageService,
         InboundQueueWorker,
         InboundQueueService,
+        { provide: NatsService, useValue: {} },
         OutboundQueueService,
         UtilitiesService,
         RequestPreparerService,

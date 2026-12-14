@@ -1,15 +1,33 @@
 import { InjectQueue } from '@nestjs/bullmq';
 import { Injectable, Logger } from '@nestjs/common';
+import { Timeout } from '@nestjs/schedule';
 import { Queue } from 'bullmq';
 
 import { MessageClass, MessageType } from '../../common/constants/enumerations';
 import { JsMsg, JSONCodec } from 'nats.ws';
+import { NatsService } from '../nats/nats.service';
 
 @Injectable()
 export class InboundQueueService {
   private readonly logger = new Logger(InboundQueueService.name);
 
-  constructor(@InjectQueue('inbound') private readonly inboundQueue: Queue) {}
+  constructor(
+    @InjectQueue('inbound') private readonly inboundQueue: Queue,
+    private readonly natsService: NatsService,
+  ) {}
+
+  @Timeout('fetch', 5000)
+  async fetch() {
+    this.logger.log(`Fetching from stream...`);
+    const iter = await this.natsService.pullConsumer.fetch({
+      max_messages: this.natsService.maxMessages,
+    });
+    for await (const m of iter) {
+      await this.addMessageToInboundQueue(m);
+      m.ack();
+    }
+    setTimeout(this.fetch.bind(this), this.natsService.pollingWait);
+  }
 
   async addMessageToInboundQueue(message: JsMsg) {
     const data = JSONCodec().decode(message.data) as object;
