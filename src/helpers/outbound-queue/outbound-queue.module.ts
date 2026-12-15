@@ -15,6 +15,7 @@ import { UtilitiesService } from '../utilities/utilities.service';
 import { MailerService } from '../mailer/mailer.service';
 import { CdogsService } from '../../external-api/cdogs/cdogs.service';
 import { PdfAttachmentService } from '../pdf-attachment/pdf-attachment.service';
+import { DatabaseOutageService } from '../database-outage/database-outage.service';
 
 @Module({
   imports: [
@@ -37,6 +38,7 @@ import { PdfAttachmentService } from '../pdf-attachment/pdf-attachment.service';
     MailerService,
     CdogsService,
     PdfAttachmentService,
+    DatabaseOutageService,
   ],
   exports: [OutboundQueueService, OutboundQueueWorker, BullModule],
 })

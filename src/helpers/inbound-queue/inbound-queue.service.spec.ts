@@ -7,6 +7,8 @@ import { mock } from '@suites/doubles.jest';
 import { JsMsg, JSONCodec } from 'nats.ws';
 import * as codec from '../../../node_modules/nats.ws/lib/nats-base-client/codec';
 import { MessageClass, MessageType } from '../../common/constants/enumerations';
+import { NatsService } from '../nats/nats.service';
+import * as NatsWS from 'nats.ws';
 
 describe('InboundQueueService', () => {
   let service: InboundQueueService;
@@ -17,11 +19,18 @@ describe('InboundQueueService', () => {
     process: jest.fn(),
   };
 
+  const natsService: any = {
+    pullConsumer: undefined,
+    maxMessages: 10,
+    pollingWait: 1000,
+  };
+
   beforeEach(async () => {
     const module: TestingModule = await Test.createTestingModule({
       imports: [ConfigModule.forRoot({ load: [configuration] })],
       providers: [
         InboundQueueService,
+        { provide: NatsService, useValue: natsService },
         {
           provide: getQueueToken('inbound'),
           useValue: mockQueue,
@@ -35,6 +44,38 @@ describe('InboundQueueService', () => {
 
   it('should be defined', () => {
     expect(service).toBeDefined();
+  });
+
+  describe('fetch tests', () => {
+    it('adds fetched messages to the inbound queue and acks them', async () => {
+      const message = mock<NatsWS.JsMsg>({ ack: jest.fn() });
+      const mockIterator = {
+        next: jest
+          .fn()
+          .mockResolvedValueOnce({ value: message, done: false })
+          .mockResolvedValue({ done: true }),
+      };
+      natsService.pullConsumer = mock<NatsWS.Consumer>({
+        fetch: async () => {
+          return mock<NatsWS.ConsumerMessages>({
+            [Symbol.asyncIterator]: jest.fn(() => mockIterator),
+          });
+        },
+      });
+      jest.useFakeTimers();
+      const timeoutSpy = jest.spyOn(global, 'setTimeout');
+      const addSpy = jest
+        .spyOn(service, 'addMessageToInboundQueue')
+        .mockResolvedValueOnce(undefined);
+      await service.fetch();
+      expect(addSpy).toHaveBeenCalledWith(message);
+      expect(message.ack).toHaveBeenCalledTimes(1);
+      expect(timeoutSpy).toHaveBeenCalledWith(
+        expect.any(Function),
+        natsService.pollingWait,
+      );
+      jest.useRealTimers();
+    });
   });
 
   describe('addMessageToInboundQueue tests', () => {

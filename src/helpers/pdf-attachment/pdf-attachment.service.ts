@@ -295,7 +295,8 @@ export class PdfAttachmentService {
   }
 }
 
-type UpstreamResponse = Pick<AxiosResponse, 'data' | 'status' | 'headers'>;
+type UpstreamResponse = Pick<AxiosResponse, 'data' | 'status'> &
+  Partial<Pick<AxiosResponse, 'headers'>>;
 
 interface FailureDetails {
   requestId?: string;

@@ -5,12 +5,10 @@ import {
   OnModuleInit,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { Timeout } from '@nestjs/schedule';
 import { AckPolicy, NatsConnection, nkeyAuthenticator } from 'nats';
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 globalThis.WebSocket = require('websocket').w3cwebsocket;
 import { connect, Consumer, JetStreamClient, JetStreamManager } from 'nats.ws';
-import { InboundQueueService } from '../inbound-queue/inbound-queue.service';
 
 @Injectable()
 export class NatsService implements OnModuleInit, OnApplicationShutdown {
@@ -31,10 +29,7 @@ export class NatsService implements OnModuleInit, OnApplicationShutdown {
 
   private readonly logger = new Logger(NatsService.name);
 
-  constructor(
-    private readonly configService: ConfigService,
-    private readonly inboundQueueService: InboundQueueService,
-  ) {
+  constructor(private readonly configService: ConfigService) {
     const nkeySeedValue = this.configService.get<string>('nats.nkeySeedValue');
     this.host = this.configService.get<string>('nats.host');
     this.nkeySeed = new TextEncoder().encode(nkeySeedValue);
@@ -76,17 +71,18 @@ export class NatsService implements OnModuleInit, OnApplicationShutdown {
       this.jetstream = this.natsConnection.jetstream();
       this.logger.log('Getting Jetstream Manager...');
       this.jetstreamManager = await this.jetstream.jetstreamManager();
-      await this.jetstreamManager.consumers.add(this.streamName, {
-        ack_policy: AckPolicy.Explicit,
-        durable_name: this.durableName,
-      });
+      await this.ensureDurableConsumer();
       this.logger.log(
         `Getting consumer: stream = ${this.streamName}, durable name = ${this.durableName}...`,
       );
-      this.pullConsumer = await this.jetstream.consumers.get(this.streamName, {
-        name_prefix: this.durableName,
-        filterSubjects: this.filterSubjects,
-      });
+      // Passing the durable name (a string) returns the existing durable consumer, whose
+      // acknowledged position is kept by the server across restarts. Passing an options
+      // object would instead create an ephemeral ordered consumer that replays the whole
+      // stream every time the pod starts.
+      this.pullConsumer = await this.jetstream.consumers.get(
+        this.streamName,
+        this.durableName,
+      );
     } catch (error) {
       this.logger.fatal(`NATS connection failed`);
       this.logger.fatal(error);
@@ -94,16 +90,23 @@ export class NatsService implements OnModuleInit, OnApplicationShutdown {
     }
   }
 
-  @Timeout('fetch', 5000)
-  async fetch() {
-    this.logger.log(`Fetching from stream...`);
-    const iter = await this.pullConsumer.fetch({
-      max_messages: this.maxMessages,
-    });
-    for await (const m of iter) {
-      await this.inboundQueueService.addMessageToInboundQueue(m);
-      m.ack();
+  // Creates the durable consumer, or updates its filter subjects if it already exists
+  // (e.g. it was created earlier without them, or the configured forms changed)
+  private async ensureDurableConsumer(): Promise<void> {
+    const consumers = this.jetstreamManager.consumers;
+    const existing = await consumers
+      .info(this.streamName, this.durableName)
+      .catch(() => null);
+    if (existing) {
+      await consumers.update(this.streamName, this.durableName, {
+        filter_subjects: this.filterSubjects,
+      });
+      return;
     }
-    setTimeout(this.fetch.bind(this), this.pollingWait);
+    await consumers.add(this.streamName, {
+      ack_policy: AckPolicy.Explicit,
+      durable_name: this.durableName,
+      filter_subjects: this.filterSubjects,
+    });
   }
 }
