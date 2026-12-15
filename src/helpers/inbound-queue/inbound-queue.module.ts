@@ -14,6 +14,7 @@ import { MailerService } from '../mailer/mailer.service';
 import { DatabaseOutageService } from '../database-outage/database-outage.service';
 import { OutboundQueueModule } from '../outbound-queue/outbound-queue.module';
 import { NatsModule } from '../nats/nats.module';
+import { CdogsQueueModule } from '../cdogs-queue/cdogs-queue.module';
 
 @Module({
   imports: [
@@ -23,6 +24,7 @@ import { NatsModule } from '../nats/nats.module';
     TypeOrmModule.forFeature([Request]),
     HttpModule,
     OutboundQueueModule,
+    CdogsQueueModule,
     NatsModule,
   ],
   providers: [

@@ -13,8 +13,7 @@ import { TypeOrmModule } from '@nestjs/typeorm';
 import { UtilitiesModule } from '../utilities/utilities.module';
 import { UtilitiesService } from '../utilities/utilities.service';
 import { MailerService } from '../mailer/mailer.service';
-import { CdogsService } from '../../external-api/cdogs/cdogs.service';
-import { PdfAttachmentService } from '../pdf-attachment/pdf-attachment.service';
+import { CdogsQueueModule } from '../cdogs-queue/cdogs-queue.module';
 import { DatabaseOutageService } from '../database-outage/database-outage.service';
 
 @Module({
@@ -26,6 +25,7 @@ import { DatabaseOutageService } from '../database-outage/database-outage.servic
     HttpModule,
     TypeOrmModule.forFeature([Request]),
     UtilitiesModule,
+    CdogsQueueModule,
   ],
   providers: [
     OutboundQueueService,
@@ -36,8 +36,6 @@ import { DatabaseOutageService } from '../database-outage/database-outage.servic
     ConfigService,
     UtilitiesService,
     MailerService,
-    CdogsService,
-    PdfAttachmentService,
     DatabaseOutageService,
   ],
   exports: [OutboundQueueService, OutboundQueueWorker, BullModule],

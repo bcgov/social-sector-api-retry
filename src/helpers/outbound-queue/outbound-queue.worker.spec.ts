@@ -9,15 +9,16 @@ import { TokenRefresherService } from '../../external-api/token-refresher/token-
 import { Request } from '../../db/entities/request.entity';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import { RequestDBService } from '../../db/request.service';
-import { Job, Worker } from 'bullmq';
+import { Job, UnrecoverableError, Worker } from 'bullmq';
 import { mock } from '@suites/doubles.jest';
 import { AxiosError, AxiosRequestHeaders, AxiosResponse } from 'axios';
 import { JwtModule } from '@nestjs/jwt';
 import { DataSource } from 'typeorm';
 import { OutboundQueueService } from './outbound-queue.service';
+import { CdogsQueueService } from '../cdogs-queue/cdogs-queue.service';
 import { MailerService } from '../mailer/mailer.service';
-import { PdfAttachmentService } from '../pdf-attachment/pdf-attachment.service';
 import { DatabaseOutageService } from '../database-outage/database-outage.service';
+import { exportedTemplatePlaceholder } from '../../common/constants/parameter-constants';
 
 // A plain data object avoids the deep mock returning truthy mocks for missing properties
 const makeJob = (data: object) => {
@@ -30,7 +31,6 @@ describe('OutboundQueueWorker', () => {
   let outboundQueueWorker: OutboundQueueWorker;
   let requestDBService: RequestDBService;
   let requestPreparerService: RequestPreparerService;
-  let pdfAttachmentService: PdfAttachmentService;
   let mailerService: MailerService;
   let queue;
 
@@ -52,6 +52,7 @@ describe('OutboundQueueWorker', () => {
         DatabaseOutageService,
         OutboundQueueWorker,
         OutboundQueueService,
+        { provide: CdogsQueueService, useValue: {} },
         RequestPreparerService,
         {
           provide: getQueueToken('outbound'),
@@ -93,10 +94,6 @@ describe('OutboundQueueWorker', () => {
             sendAdminAlert: jest.fn(),
           },
         },
-        {
-          provide: PdfAttachmentService,
-          useValue: { createFormPdfAttachment: jest.fn() },
-        },
       ],
       imports: [JwtModule.register({ global: true })],
     }).compile();
@@ -106,8 +103,6 @@ describe('OutboundQueueWorker', () => {
     requestPreparerService = module.get<RequestPreparerService>(
       RequestPreparerService,
     );
-    pdfAttachmentService =
-      module.get<PdfAttachmentService>(PdfAttachmentService);
     mailerService = module.get<MailerService>(MailerService);
     queue = module.get(getQueueToken('outbound'));
     jest.useFakeTimers();
@@ -194,24 +189,23 @@ describe('OutboundQueueWorker', () => {
       expect(dbRemoveSpy).toHaveBeenCalledWith(job.data.id);
       expect(requestSpy).toHaveBeenCalledTimes(1);
       expect(requestSpy).toHaveBeenCalledWith(req);
-      expect(pdfAttachmentService.createFormPdfAttachment).toHaveBeenCalledWith(
-        req,
-        { status: 200 },
-      );
     });
 
-    it('should not attempt a PDF attachment when the upstream request fails', async () => {
+    it('should not send a request that still has the generated PDF placeholder', async () => {
       const job = makeJob({ id: 'dbId' });
-      jest
-        .spyOn(requestDBService, 'findOne')
-        .mockResolvedValueOnce(Object.assign(new Request(), {}));
-      jest
-        .spyOn(requestPreparerService, 'sendOutboundSiebelRequest')
-        .mockResolvedValueOnce({ status: 400 } as AxiosResponse);
-      await outboundQueueWorker.processSiebel(job as unknown as Job);
-      expect(
-        pdfAttachmentService.createFormPdfAttachment,
-      ).not.toHaveBeenCalled();
+      jest.spyOn(requestDBService, 'findOne').mockResolvedValueOnce(
+        Object.assign(new Request(), {
+          body: JSON.stringify({ file: exportedTemplatePlaceholder }),
+        }),
+      );
+      const requestSpy = jest.spyOn(
+        requestPreparerService,
+        'sendOutboundSiebelRequest',
+      );
+      await expect(
+        outboundQueueWorker.processSiebel(job as unknown as Job),
+      ).rejects.toBeInstanceOf(UnrecoverableError);
+      expect(requestSpy).not.toHaveBeenCalled();
     });
 
     it('should record the upstream result before removing the request and emailing', async () => {

@@ -2,7 +2,7 @@ import { Test, TestingModule } from '@nestjs/testing';
 import { HttpService } from '@nestjs/axios';
 import { CACHE_MANAGER } from '@nestjs/cache-manager';
 import { ConfigService } from '@nestjs/config';
-import { AxiosError, AxiosRequestHeaders } from 'axios';
+import { AxiosError, AxiosRequestHeaders, isAxiosError } from 'axios';
 import { of, throwError } from 'rxjs';
 import { CdogsService } from './cdogs.service';
 
@@ -107,8 +107,12 @@ describe('CdogsService', () => {
           }),
       ),
     );
-    await expect(service.renderPdf(renderOptions)).rejects.toThrow(
+    const error = await service.renderPdf(renderOptions).catch((e) => e);
+    expect(error.message).toBe(
       'CDOGS render failed with status 400: template invalid',
     );
+    // still an AxiosError, so callers can check the status
+    expect(isAxiosError(error)).toBe(true);
+    expect(error.response.status).toBe(400);
   });
 });

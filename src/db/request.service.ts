@@ -10,7 +10,9 @@ import {
 import { Request } from './entities/request.entity';
 import { ExpandedCreateRequestDto } from '../dto/create-request.dto';
 import { OutboundQueueService } from '../helpers/outbound-queue/outbound-queue.service';
+import { CdogsQueueService } from '../helpers/cdogs-queue/cdogs-queue.service';
 import { UpstreamType } from '../common/constants/enumerations';
+import { exportedTemplatePlaceholder } from '../common/constants/parameter-constants';
 
 @Injectable()
 export class RequestDBService {
@@ -19,6 +21,7 @@ export class RequestDBService {
     private readonly requestsRepository: Repository<Request>,
     private dataSource: DataSource,
     private readonly outboundQueueService: OutboundQueueService,
+    private readonly cdogsQueueService: CdogsQueueService,
   ) {}
 
   async findAll(): Promise<Request[]> {
@@ -90,7 +93,12 @@ export class RequestDBService {
       const result = await this.requestsRepository.findOneBy({
         id,
       });
-      await this.outboundQueueService.addRequestToTypeQueue(result);
+      if (result.body?.includes(JSON.stringify(exportedTemplatePlaceholder))) {
+        // A PDF has to be generated first; the cdogs queue then adds the request to the outbound queue
+        await this.cdogsQueueService.addRequestToCdogsQueue(result.id);
+      } else {
+        await this.outboundQueueService.addRequestToTypeQueue(result);
+      }
       await queryRunner.commitTransaction();
       return result;
     } catch (err) {
@@ -99,6 +107,11 @@ export class RequestDBService {
     } finally {
       await queryRunner.release();
     }
+  }
+
+  /** Stores the upstream body with the generated PDF inserted */
+  async updateBody(id: string, body: string): Promise<void> {
+    await this.requestsRepository.update({ id }, { body });
   }
 
   async updateOne(request: Partial<Request>): Promise<UpdateResult> {

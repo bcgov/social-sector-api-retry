@@ -7,6 +7,7 @@ import { ConfigService } from '@nestjs/config';
 import { RequestDBService } from '../../db/request.service';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { OutboundQueueModule } from '../../helpers/outbound-queue/outbound-queue.module';
+import { CdogsQueueModule } from '../../helpers/cdogs-queue/cdogs-queue.module';
 
 @Module({
   controllers: [EnqueueController],
@@ -16,6 +17,10 @@ import { OutboundQueueModule } from '../../helpers/outbound-queue/outbound-queue
     ConfigService,
     RequestDBService,
   ],
-  imports: [TypeOrmModule.forFeature([Request]), OutboundQueueModule],
+  imports: [
+    TypeOrmModule.forFeature([Request]),
+    OutboundQueueModule,
+    CdogsQueueModule,
+  ],
 })
 export class EnqueueModule {}

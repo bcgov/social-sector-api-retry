@@ -10,8 +10,15 @@ const upstreamDateFormatNoTime = 'MM/dd/yyyy';
 const uniformResponseParamName = 'uniformresponse';
 const trustedIdirHeaderName = 'X-ICM-TrustedUsername';
 const isApprovedForIngestionKey = 'isApprovedForIngestion';
-const attachmentFileFieldName = 'Attachment Id';
-const memoAttachmentParentFieldName = 'Memo Id';
+// Hidden CHEFS component whose properties configure CDOGS generation for the form
+const cdogsSettingsKey = 'CDOGS_Settings';
+// Component property: if present, the generated PDF is inserted at the component's jsonpath
+const insertExportedTemplateProperty = 'insertExportedTemplate';
+// Component property: if present, the component is part of the attachment holding the generated PDF, and is
+// mapped like any other field, but into a new array element appended after the existing ones
+const exportedTemplateAttachmentProperty = 'exportedTemplateAttachment';
+// Placeholder mapped into the upstream body at ingestion, replaced by the PDF (base64) in the CDOGS queue
+const exportedTemplatePlaceholder = '__CDOGS_EXPORTED_TEMPLATE__';
 
 export {
   CONTENT_TYPE,
@@ -26,6 +33,8 @@ export {
   uniformResponseParamName,
   trustedIdirHeaderName,
   isApprovedForIngestionKey,
-  attachmentFileFieldName,
-  memoAttachmentParentFieldName,
+  cdogsSettingsKey,
+  insertExportedTemplateProperty,
+  exportedTemplateAttachmentProperty,
+  exportedTemplatePlaceholder,
 };

@@ -5,10 +5,13 @@ import {
   WorkerHost,
 } from '@nestjs/bullmq';
 import { BadRequestException, Logger } from '@nestjs/common';
-import { Job, Queue, UnrecoverableError, Worker } from 'bullmq';
-import { RequestPreparerService } from '../../external-api/request-preparer/request-preparer.service';
+import { Job, Queue, UnrecoverableError } from 'bullmq';
+import {
+  FormDocumentTemplate,
+  RequestPreparerService,
+} from '../../external-api/request-preparer/request-preparer.service';
 import { RequestDBService } from '../../db/request.service';
-import { isAxiosError, HttpStatusCode } from 'axios';
+import { isAxiosError } from 'axios';
 import { ConfigService } from '@nestjs/config';
 import {
   HttpMethod,
@@ -20,14 +23,18 @@ import { FormConfig } from '../../configuration/form-configs';
 import { MailerService } from '../mailer/mailer.service';
 import { dbUpdateError } from '../../common/constants/errors';
 import {
-  chefsRetryWaitSeconds,
+  cdogsSettingsKey,
   CONTENT_TYPE,
+  exportedTemplateAttachmentProperty,
+  exportedTemplatePlaceholder,
+  insertExportedTemplateProperty,
   isApprovedForIngestionKey,
   trustedIdirHeaderName,
   uniformResponseParamName,
 } from '../../common/constants/parameter-constants';
 import util from 'node:util';
 import { isDatabaseConnectionError } from '../utilities/database-errors';
+import { blockQueueIfChefsUnavailable } from '../utilities/chefs-errors';
 import { DatabaseOutageService } from '../database-outage/database-outage.service';
 
 @Processor('inbound', { limiter: { max: 1_000_000, duration: 1000 } })
@@ -144,16 +151,33 @@ export class InboundQueueWorker extends WorkerHost {
    * component (e.g. an Edit Grid), or an empty string if not currently inside one. This is
    * prepended to each component's own key, since fields nested inside an array component cannot
    * include a "." in their own key
+   * @param exportedTemplateMap reference to an empty object, which will become the mapping of components
+   * with an "insertExportedTemplate" property (where the generated PDF is inserted), instead of
+   * adding them to schemaMap
+   * @param exportedTemplateAttachmentMap same, for components with an "exportedTemplateAttachment"
+   * property (the other fields of the attachment holding the generated PDF)
    */
   grabDynamicFieldMappingsRecursive(
     components: Array<object> | undefined | null,
     schemaMap: object,
     pathPrefix = '',
+    exportedTemplateMap: object = {},
+    exportedTemplateAttachmentMap: object = {},
   ) {
     for (const component of components) {
       const fullKey = `${pathPrefix}${component['key']}`;
       if (component['properties'] && component['properties']['jsonpath']) {
-        schemaMap[fullKey] = component['properties']['jsonpath'];
+        // Only the existence of the property matters, not its value
+        if (insertExportedTemplateProperty in component['properties']) {
+          exportedTemplateMap[fullKey] = component['properties']['jsonpath'];
+        } else if (
+          exportedTemplateAttachmentProperty in component['properties']
+        ) {
+          exportedTemplateAttachmentMap[fullKey] =
+            component['properties']['jsonpath'];
+        } else {
+          schemaMap[fullKey] = component['properties']['jsonpath'];
+        }
       }
       // If this component is itself a repeating/array component, its own (fully-qualified) key
       // becomes the path prefix for all of its descendants
@@ -170,6 +194,8 @@ export class InboundQueueWorker extends WorkerHost {
           component['components'],
           schemaMap,
           childPrefix,
+          exportedTemplateMap,
+          exportedTemplateAttachmentMap,
         );
       } else if (
         typeof component['columns'] === 'object' &&
@@ -179,6 +205,8 @@ export class InboundQueueWorker extends WorkerHost {
           component['columns'],
           schemaMap,
           childPrefix,
+          exportedTemplateMap,
+          exportedTemplateAttachmentMap,
         );
       }
     }
@@ -209,6 +237,46 @@ export class InboundQueueWorker extends WorkerHost {
         this.grabJsonBasePathRecursive(component['columns']);
       }
     }
+  }
+
+  /**
+   * Recursively looks for a component with the given key that has properties
+   * @param components the root components object in the version schema
+   * @param key the key of the component to look for
+   * @returns a copy of the properties of the first matching component, or undefined if not found
+   */
+  grabComponentPropertiesRecursive(
+    components: Array<object> | undefined | null,
+    key: string,
+  ): object | undefined {
+    for (const component of components ?? []) {
+      if (component['key'] == key && component['properties']) {
+        return structuredClone(component['properties']) as object;
+      }
+      const children = component['components'] ?? component['columns'];
+      if (typeof children === 'object' && children != null) {
+        const found = this.grabComponentPropertiesRecursive(children, key);
+        if (found) {
+          return found;
+        }
+      }
+    }
+    return undefined;
+  }
+
+  /**
+   * Whether CDOGS generation was turned off for the form with the "disableGeneration" property of the
+   * hidden CDOGS_Settings component. CHEFS custom properties are strings, so "true" disables it.
+   * @param components the root components object in the version schema
+   */
+  isCdogsGenerationDisabled(
+    components: Array<object> | undefined | null,
+  ): boolean {
+    const settings = this.grabComponentPropertiesRecursive(
+      components,
+      cdogsSettingsKey,
+    );
+    return String(settings?.['disableGeneration']).toLowerCase() === 'true';
   }
 
   /**
@@ -525,18 +593,39 @@ export class InboundQueueWorker extends WorkerHost {
     return path.endsWith('[') ? 'array' : 'object';
   }
 
-  formatDynamicForUpstream(body: object) {
+  /**
+   * @param body the CHEFS submission response
+   * @param insertExportedTemplate whether a PDF will be generated for the submission. If so, the
+   * placeholder for it is mapped to the output path of each component with an "insertExportedTemplate"
+   * property, together with the components with an "exportedTemplateAttachment" property, as a new
+   * array element appended after any existing ones. Otherwise, those components are left out of the
+   * upstream body
+   */
+  formatDynamicForUpstream(body: object, insertExportedTemplate = false) {
     const submissionData = body['submission']['submission']['data'];
     const fieldSchema = body['version']['schema']['components'];
     const formId = body['version']['formId'];
     const schemaMap = {};
+    const exportedTemplateMap = {};
+    const exportedTemplateAttachmentMap = {};
     // Grab base paths, if applicable
     const basePathMap = this.grabJsonBasePathRecursive(fieldSchema);
     // Grab submission data -> output key name mapping
-    this.grabDynamicFieldMappingsRecursive(fieldSchema, schemaMap);
+    this.grabDynamicFieldMappingsRecursive(
+      fieldSchema,
+      schemaMap,
+      '',
+      exportedTemplateMap,
+      exportedTemplateAttachmentMap,
+    );
     if (basePathMap && Object.keys(basePathMap).length !== 0) {
       // Add base paths into output path keys, if applicable
       this.formatSchemaMapWithBasePaths(schemaMap, basePathMap);
+      this.formatSchemaMapWithBasePaths(exportedTemplateMap, basePathMap);
+      this.formatSchemaMapWithBasePaths(
+        exportedTemplateAttachmentMap,
+        basePathMap,
+      );
     }
     let upstreamBody = {};
     for (const [submissionPath, outputPath] of Object.entries(schemaMap)) {
@@ -548,9 +637,58 @@ export class InboundQueueWorker extends WorkerHost {
         outputPath,
       );
     }
+    if (insertExportedTemplate && Object.keys(exportedTemplateMap).length > 0) {
+      // Map the attachment holding the generated PDF separately, so that it does not merge into
+      // attachments already in the body
+      let generatedBody = {};
+      for (const [submissionPath, outputPath] of Object.entries(
+        exportedTemplateAttachmentMap,
+      )) {
+        generatedBody = this.mapSubmissionUsingSchemaRecursive(
+          submissionData,
+          generatedBody,
+          submissionPath,
+          outputPath,
+        );
+      }
+      for (const outputPath of Object.values(exportedTemplateMap)) {
+        generatedBody = this.mapSubmissionInnerObjectRecursive(
+          exportedTemplatePlaceholder,
+          generatedBody,
+          this.convertJsonpathToPath(outputPath as string),
+        ) as object;
+      }
+      this.appendGeneratedAttachment(upstreamBody, generatedBody);
+    }
     console.log(util.inspect(upstreamBody, true, 10));
     // Format the request as required for outbound worker and siebel
     return this.formatSiebelUpstream(upstreamBody, submissionData, formId);
+  }
+
+  /**
+   * Adds the generated attachment to the upstream body. Arrays in it are appended to the arrays at the same
+   * path in the body (created if there are none), so existing elements, such as other attachments, are
+   * left alone, and the generated attachment is the only element if there were none. Anything else is
+   * merged in
+   * @param target the upstream body
+   * @param generated what was mapped from the components for the generated attachment
+   */
+  appendGeneratedAttachment(target: object, generated: object) {
+    for (const [key, value] of Object.entries(generated)) {
+      if (Array.isArray(value)) {
+        if (!Array.isArray(target[key])) {
+          target[key] = [];
+        }
+        target[key].push(...value);
+      } else if (typeof value === 'object' && value !== null) {
+        if (typeof target[key] !== 'object' || target[key] === null) {
+          target[key] = {};
+        }
+        this.appendGeneratedAttachment(target[key], value);
+      } else {
+        target[key] = value;
+      }
+    }
   }
 
   async processFormSubmission(job: Job<any, any, string>) {
@@ -565,21 +703,11 @@ export class InboundQueueWorker extends WorkerHost {
         await this.requestPreparerService.getFormSubmissionPayload(data);
     } catch (error) {
       if (isAxiosError(error)) {
-        // error.status is not always set; fall back to error.response.status
-        const axiosStatus = error.status ?? error.response?.status;
-        // Rate limit the queue (for all workers) while CHEFS is rate limiting or unavailable
-        // (connection error, 502, 503, 504)
-        const retryAfterSeconds = this.getChefsBlockSeconds(
-          axiosStatus,
-          error.response?.headers?.[`retry-after`],
+        await blockQueueIfChefsUnavailable(
+          error,
+          this.inboundQueue,
+          this.logger,
         );
-        if (retryAfterSeconds) {
-          this.logger.error(
-            `CHEFS request failed (${axiosStatus ?? error.message}), blocking queue for ${retryAfterSeconds} seconds...`,
-          );
-          await this.inboundQueue.rateLimit(retryAfterSeconds * 1000);
-          throw Worker.RateLimitError(); // return to queue without consuming an attempt
-        }
         throw error; // return to queue
       } else {
         // Complete job if form is not currently accepted; nothing was persisted
@@ -601,6 +729,12 @@ export class InboundQueueWorker extends WorkerHost {
       return;
     }
 
+    // Get the form's document template (cached) before persisting anything, for the same reason
+    const template = await this.getDocumentTemplateToGenerate(
+      formId,
+      response.data?.['version']?.['schema']?.['components'],
+    );
+
     // Check if data has already been added to DB. If not, add it
     let requestData = await this.requestDBService.findOneByFormSubmissionId(
       job.id,
@@ -615,7 +749,10 @@ export class InboundQueueWorker extends WorkerHost {
     // Add to outbound queue
     let updateObject;
     try {
-      updateObject = this.formatDynamicForUpstream(response.data);
+      updateObject = this.formatDynamicForUpstream(
+        response.data,
+        Boolean(template),
+      );
     } catch (error) {
       // Complete job and delete DB entry if form is not formatted correctly
       this.logger.error(`Formatting error`);
@@ -645,23 +782,24 @@ export class InboundQueueWorker extends WorkerHost {
     this.logger.log(`Grabbed form data for request with id '${result.id}'`);
   }
 
-  // Returns how long to block the queue for, or undefined if the error should not block it
-  private getChefsBlockSeconds(
-    status: number | undefined,
-    retryAfterHeader: unknown,
-  ): number | undefined {
-    if (status === HttpStatusCode.TooManyRequests) {
-      return Number.parseInt(String(retryAfterHeader)) || chefsRetryWaitSeconds;
+  /**
+   * Gets the form's CDOGS template if a PDF is to be generated for its submissions: there is a template
+   * in CHEFS and generation was not disabled in the form
+   * @returns the template, or null if no PDF is to be generated
+   */
+  private async getDocumentTemplateToGenerate(
+    formId: string,
+    components: Array<object> | undefined,
+  ): Promise<FormDocumentTemplate | null> {
+    if (this.isCdogsGenerationDisabled(components)) {
+      return null;
     }
-    const unavailableStatuses: number[] = [
-      HttpStatusCode.BadGateway,
-      HttpStatusCode.ServiceUnavailable,
-      HttpStatusCode.GatewayTimeout,
-    ];
-    if (!status || unavailableStatuses.includes(status)) {
-      return chefsRetryWaitSeconds;
+    try {
+      return await this.requestPreparerService.getFormDocumentTemplate(formId);
+    } catch (error) {
+      await blockQueueIfChefsUnavailable(error, this.inboundQueue, this.logger);
+      throw error; // uses an attempt
     }
-    return undefined;
   }
 
   /**

@@ -11,8 +11,8 @@ import { RequestDBService } from '../../db/request.service';
 import { HttpStatusCode, isAxiosError } from 'axios';
 import { ConfigService } from '@nestjs/config';
 import { UpstreamType } from '../../common/constants/enumerations';
+import { exportedTemplatePlaceholder } from '../../common/constants/parameter-constants';
 import { MailerService } from '../mailer/mailer.service';
-import { PdfAttachmentService } from '../pdf-attachment/pdf-attachment.service';
 import { isDatabaseConnectionError } from '../utilities/database-errors';
 import { DatabaseOutageService } from '../database-outage/database-outage.service';
 
@@ -45,7 +45,6 @@ export class OutboundQueueWorker extends WorkerHost {
     private readonly configService: ConfigService,
     private readonly mailerService: MailerService,
     private readonly databaseOutageService: DatabaseOutageService,
-    private readonly pdfAttachmentService: PdfAttachmentService,
   ) {
     super();
     this.queueDelay = this.configService.get<number>(
@@ -94,6 +93,12 @@ export class OutboundQueueWorker extends WorkerHost {
         `Upstream request with id '${job.data.id}' was already sent, skipping to completion`,
       );
     } else {
+      // The generated PDF is inserted by the CDOGS queue; never send the placeholder upstream
+      if (requestData?.body?.includes(exportedTemplatePlaceholder)) {
+        throw new UnrecoverableError(
+          `Request with id '${job.data.id}' still has the generated PDF placeholder in its body`,
+        );
+      }
       // Try upstream request
       let response;
       try {
@@ -165,12 +170,6 @@ export class OutboundQueueWorker extends WorkerHost {
         responseData ?? 'unknown',
       );
       this.logger.log(`Completed upstream request with id '${job.data.id}'`);
-      // Best effort and never throws, so it can't fail or retry a job whose record already exists upstream.
-      // Done after the DB entry is removed so a slow or failing attachment can't cause a duplicate record.
-      await this.pdfAttachmentService.createFormPdfAttachment(requestData, {
-        status: statusCode,
-        data: responseData,
-      });
     }
   }
 

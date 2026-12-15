@@ -274,15 +274,39 @@ env:
           name: social-retry
           key: CDOGS_CLIENT_SECRET
           optional: true
-  - name: ATTACHMENTS_POST_ENDPOINT
+  - name: CDOGS_RETRY_DELAY_MS
     valueFrom:
       configMapKeyRef:
           name: social-retry-config
-          key: ATTACHMENTS_POST_ENDPOINT
+          key: CDOGS_RETRY_DELAY_MS
           optional: true
-  - name: ATTACHMENTS_POST_WORKSPACE
+  - name: CDOGS_BACKOFF_DELAY_MS
     valueFrom:
       configMapKeyRef:
           name: social-retry-config
-          key: ATTACHMENTS_POST_WORKSPACE
+          key: CDOGS_BACKOFF_DELAY_MS
+          optional: true
+  - name: CDOGS_MAX_ATTEMPTS
+    valueFrom:
+      configMapKeyRef:
+          name: social-retry-config
+          key: CDOGS_MAX_ATTEMPTS
+          optional: true
+  - name: CHEFS_GET_DOCUMENT_TEMPLATES_ENDPOINT
+    valueFrom:
+      configMapKeyRef:
+          name: social-retry-config
+          key: CHEFS_GET_DOCUMENT_TEMPLATES_ENDPOINT
+          optional: true
+  - name: CHEFS_GET_DOCUMENT_TEMPLATE_ENDPOINT
+    valueFrom:
+      configMapKeyRef:
+          name: social-retry-config
+          key: CHEFS_GET_DOCUMENT_TEMPLATE_ENDPOINT
+          optional: true
+  - name: CHEFS_TEMPLATE_CACHE_TTL_MS
+    valueFrom:
+      configMapKeyRef:
+          name: social-retry-config
+          key: CHEFS_TEMPLATE_CACHE_TTL_MS
           optional: true

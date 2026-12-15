@@ -112,11 +112,10 @@ export class CdogsService {
       return Buffer.from(response.data);
     } catch (error) {
       if (isAxiosError(error) && error.response?.data) {
-        // Error bodies are returned as raw bytes because of responseType
+        // Error bodies are returned as raw bytes because of responseType. The AxiosError itself is
+        // kept (with the decoded body in its message) so callers can still check its status
         const details = Buffer.from(error.response.data).toString('utf8');
-        throw new Error(
-          `CDOGS render failed with status ${error.response.status}: ${details}`,
-        );
+        error.message = `CDOGS render failed with status ${error.response.status}: ${details}`;
       }
       throw error;
     }

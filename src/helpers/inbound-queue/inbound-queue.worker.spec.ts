@@ -26,9 +26,14 @@ import {
   UpstreamType,
 } from '../../common/constants/enumerations';
 import { OutboundQueueService } from '../outbound-queue/outbound-queue.service';
+import { CdogsQueueService } from '../cdogs-queue/cdogs-queue.service';
 import {
+  cdogsSettingsKey,
   chefsRetryWaitSeconds,
   CONTENT_TYPE,
+  exportedTemplateAttachmentProperty,
+  exportedTemplatePlaceholder,
+  insertExportedTemplateProperty,
   trustedIdirHeaderName,
   uniformResponseParamName,
 } from '../../common/constants/parameter-constants';
@@ -131,6 +136,10 @@ describe('InboundQueueWorker', () => {
         InboundQueueService,
         { provide: NatsService, useValue: {} },
         OutboundQueueService,
+        {
+          provide: CdogsQueueService,
+          useValue: { addRequestToCdogsQueue: jest.fn() },
+        },
         UtilitiesService,
         RequestPreparerService,
         {
@@ -803,6 +812,322 @@ describe('InboundQueueWorker', () => {
           nested: { isApprovedForIngestion: 'approved by Jane' },
         }),
       ).toBe(true);
+    });
+  });
+
+  describe('CDOGS generation', () => {
+    const exportedTemplateComponent = {
+      key: 'AttachmentFile',
+      properties: {
+        jsonpath: 'Attachments[>Attachment Id',
+        [insertExportedTemplateProperty]: '',
+      },
+    };
+    const cdogsBody = (components: Array<object>) => ({
+      submission: {
+        confirmationId: 'ABC123',
+        submission: {
+          data: {
+            name: 'value',
+            userDataRetryApi: { username: 'u', email: 'e' },
+          },
+        },
+      },
+      version: {
+        formId: 'dynamic',
+        version: 2,
+        schema: {
+          components: [
+            { key: 'name', properties: { jsonpath: 'Name' } },
+            ...components,
+          ],
+        },
+      },
+    });
+    const template = {
+      id: 'templateId',
+      filename: 'template.docx',
+      fileType: 'docx',
+      templateBase64: 'dGVtcGxhdGU=',
+    };
+
+    it('should map the placeholder to the output path of a component with insertExportedTemplate', () => {
+      const result = inboundQueueWorker.formatDynamicForUpstream(
+        cdogsBody([exportedTemplateComponent]),
+        true,
+      );
+      expect(JSON.parse(result.body)).toEqual({
+        Name: 'value',
+        Attachments: [{ 'Attachment Id': exportedTemplatePlaceholder }],
+      });
+    });
+
+    describe('with other attachments in the body', () => {
+      const attachmentComponents = [
+        {
+          key: 'grid',
+          type: 'editgrid',
+          components: [
+            { key: 'fileName', properties: { jsonpath: 'Attachments[>Name' } },
+            { key: 'file', properties: { jsonpath: 'Attachments[>File' } },
+          ],
+        },
+        {
+          key: 'generatedName',
+          properties: {
+            jsonpath: 'Attachments[>Name',
+            [exportedTemplateAttachmentProperty]: '',
+          },
+        },
+        {
+          key: 'pdf',
+          properties: {
+            jsonpath: 'Attachments[>File',
+            [insertExportedTemplateProperty]: '',
+          },
+        },
+      ];
+      const withData = (components: Array<object>, data: object) => {
+        const body = cdogsBody(components);
+        Object.assign(body.submission.submission.data, data);
+        return body;
+      };
+
+      it('should append the generated attachment after the existing ones, leaving them untouched', () => {
+        const result = inboundQueueWorker.formatDynamicForUpstream(
+          withData(attachmentComponents, {
+            grid: [
+              { fileName: 'a', file: 'F1' },
+              { fileName: 'b', file: 'F2' },
+            ],
+            generatedName: 'Generated',
+          }),
+          true,
+        );
+        expect(JSON.parse(result.body).Attachments).toEqual([
+          { Name: 'a', File: 'F1' },
+          { Name: 'b', File: 'F2' },
+          { Name: 'Generated', File: exportedTemplatePlaceholder },
+        ]);
+      });
+
+      it('should make the generated attachment the only one when there are no others', () => {
+        const result = inboundQueueWorker.formatDynamicForUpstream(
+          withData(attachmentComponents, { generatedName: 'Generated' }),
+          true,
+        );
+        expect(JSON.parse(result.body).Attachments).toEqual([
+          { Name: 'Generated', File: exportedTemplatePlaceholder },
+        ]);
+      });
+
+      it.each([
+        [0, []],
+        [1, [{ Name: 'a', File: 'F1' }]],
+        [
+          3,
+          [
+            { Name: 'a', File: 'F1' },
+            { Name: 'b', File: 'F2' },
+            { Name: 'c', File: 'F3' },
+          ],
+        ],
+      ])(
+        'should append a single PDF component (no other attachment fields) after an Edit Grid with %s row(s)',
+        (_rowCount, rows) => {
+          const result = inboundQueueWorker.formatDynamicForUpstream(
+            withData([attachmentComponents[0], attachmentComponents[2]], {
+              grid: rows.map(({ Name, File }) => ({
+                fileName: Name,
+                file: File,
+              })),
+            }),
+            true,
+          );
+          expect(JSON.parse(result.body).Attachments).toEqual([
+            ...rows,
+            { File: exportedTemplatePlaceholder },
+          ]);
+        },
+      );
+
+      it('should append after an Edit Grid when the attachments array is under a base path', () => {
+        const withBasePath = (jsonpath: string) => ({
+          ...attachmentComponents[0],
+          components: (
+            attachmentComponents[0]['components'] as Array<object>
+          ).map((component) => ({
+            ...component,
+            properties: {
+              jsonpath: component['properties'].jsonpath.replace(
+                'Attachments[',
+                jsonpath,
+              ),
+            },
+          })),
+        });
+        const result = inboundQueueWorker.formatDynamicForUpstream(
+          withData(
+            [
+              { key: 'Base_Paths', properties: { bp: 'Msg>Attachments[' } },
+              withBasePath('$bp'),
+              {
+                key: 'pdf',
+                properties: {
+                  jsonpath: '$bp>File',
+                  [insertExportedTemplateProperty]: '',
+                },
+              },
+            ],
+            {
+              grid: [
+                { fileName: 'a', file: 'F1' },
+                { fileName: 'b', file: 'F2' },
+              ],
+            },
+          ),
+          true,
+        );
+        expect(JSON.parse(result.body).Msg.Attachments).toEqual([
+          { Name: 'a', File: 'F1' },
+          { Name: 'b', File: 'F2' },
+          { File: exportedTemplatePlaceholder },
+        ]);
+      });
+
+      it('should leave out the generated attachment fields when no PDF is generated, or there is no component for the PDF', () => {
+        const data = {
+          grid: [{ fileName: 'a', file: 'F1' }],
+          generatedName: 'Generated',
+        };
+        const expected = [{ Name: 'a', File: 'F1' }];
+        const noPdf = inboundQueueWorker.formatDynamicForUpstream(
+          withData(attachmentComponents, data),
+          false,
+        );
+        expect(JSON.parse(noPdf.body).Attachments).toEqual(expected);
+        const noPdfComponent = inboundQueueWorker.formatDynamicForUpstream(
+          withData(attachmentComponents.slice(0, 2), data),
+          true,
+        );
+        expect(JSON.parse(noPdfComponent.body).Attachments).toEqual(expected);
+      });
+    });
+
+    it('should leave out components with insertExportedTemplate when no PDF is generated', () => {
+      const result = inboundQueueWorker.formatDynamicForUpstream(
+        cdogsBody([exportedTemplateComponent]),
+      );
+      expect(JSON.parse(result.body)).toEqual({ Name: 'value' });
+    });
+
+    it.each([
+      ['true', true],
+      ['TRUE', true],
+      ['false', false],
+      [undefined, false],
+    ])(
+      'should read disableGeneration %s from a nested CDOGS settings component',
+      (value, expected) => {
+        const components = [
+          {
+            key: 'container',
+            components: [
+              {
+                key: cdogsSettingsKey,
+                properties: { disableGeneration: value },
+              },
+            ],
+          },
+        ];
+        expect(inboundQueueWorker.isCdogsGenerationDisabled(components)).toBe(
+          expected,
+        );
+      },
+    );
+
+    const processWithTemplate = async (
+      body: object,
+      templateResult: object | null,
+    ) => {
+      const job = mock<Job>({ id: 'formId', name: 'siebel' });
+      job.data = { meta: { formId: 'dynamic' } };
+      const req = Object.assign(new Request(), { id: 'dbId' });
+      jest
+        .spyOn(requestDBService, 'findOneByFormSubmissionId')
+        .mockResolvedValueOnce(req);
+      const dbUpdateSpy = jest
+        .spyOn(requestDBService, 'updateAndAddToQueue')
+        .mockResolvedValueOnce(req);
+      jest
+        .spyOn(requestPreparerService, 'getFormSubmissionPayload')
+        .mockResolvedValueOnce({ status: 200, data: body } as AxiosResponse);
+      const templateSpy = jest
+        .spyOn(requestPreparerService, 'getFormDocumentTemplate')
+        .mockResolvedValueOnce(templateResult as any);
+      await inboundQueueWorker.processFormSubmission(job as unknown as Job);
+      return { dbUpdateSpy, templateSpy };
+    };
+
+    it('should add the placeholder to the body sent to the queues when the form has a template', async () => {
+      const { dbUpdateSpy, templateSpy } = await processWithTemplate(
+        cdogsBody([exportedTemplateComponent]),
+        template,
+      );
+      expect(templateSpy).toHaveBeenCalledWith('dynamic');
+      expect(dbUpdateSpy.mock.calls[0][0]['body']).toContain(
+        exportedTemplatePlaceholder,
+      );
+    });
+
+    it('should not add the placeholder when the form has no template', async () => {
+      const { dbUpdateSpy } = await processWithTemplate(
+        cdogsBody([exportedTemplateComponent]),
+        null,
+      );
+      expect(dbUpdateSpy.mock.calls[0][0]['body']).not.toContain(
+        exportedTemplatePlaceholder,
+      );
+    });
+
+    it('should not fetch the template when generation is disabled for the form', async () => {
+      const { dbUpdateSpy, templateSpy } = await processWithTemplate(
+        cdogsBody([
+          exportedTemplateComponent,
+          {
+            key: cdogsSettingsKey,
+            properties: { disableGeneration: 'true' },
+          },
+        ]),
+        template,
+      );
+      expect(templateSpy).not.toHaveBeenCalled();
+      expect(dbUpdateSpy.mock.calls[0][0]['body']).not.toContain(
+        exportedTemplatePlaceholder,
+      );
+    });
+
+    it('should rate limit the queue without persisting anything when CHEFS is unavailable for the template', async () => {
+      const job = mock<Job>({ id: 'formId', name: 'siebel' });
+      job.data = { param: 'value' };
+      jest
+        .spyOn(requestPreparerService, 'getFormSubmissionPayload')
+        .mockResolvedValueOnce({
+          status: 200,
+          data: cdogsBody([exportedTemplateComponent]),
+        } as AxiosResponse);
+      jest
+        .spyOn(requestPreparerService, 'getFormDocumentTemplate')
+        .mockRejectedValueOnce(new AxiosError('Unavailable'));
+      const dbCreateSpy = jest.spyOn(requestDBService, 'createWebhookEntry');
+      const rateLimitSpy = jest
+        .spyOn(queue, 'rateLimit')
+        .mockImplementationOnce(async () => {});
+      await expect(
+        inboundQueueWorker.processFormSubmission(job as unknown as Job),
+      ).rejects.toHaveProperty('name', Worker.RateLimitError().name);
+      expect(rateLimitSpy).toHaveBeenCalledWith(chefsRetryWaitSeconds * 1000);
+      expect(dbCreateSpy).not.toHaveBeenCalled();
     });
   });
 
