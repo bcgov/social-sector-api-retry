@@ -38,9 +38,10 @@ export default () => {
       },
       queueOptions: {
         retryDelayMs:
-          Number.parseInt(process.env.SIEBEL_RETRY_DELAY_MS) ?? 900000,
+          Number.parseInt(process.env.SIEBEL_RETRY_DELAY_MS) || 900000,
         backoffDelayMs:
-          Number.parseInt(process.env.SIEBEL_BACKOFF_DELAY_MS) ?? 30000,
+          Number.parseInt(process.env.SIEBEL_BACKOFF_DELAY_MS) || 30000,
+        maxAttempts: Number.parseInt(process.env.SIEBEL_MAX_ATTEMPTS) || 10,
       },
     },
     authorizedUrls: {

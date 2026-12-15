@@ -9,20 +9,27 @@ import { TokenRefresherService } from '../../external-api/token-refresher/token-
 import { Request } from '../../db/entities/request.entity';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import { RequestDBService } from '../../db/request.service';
-import { UtilitiesService } from '../utilities/utilities.service';
-import { Job } from 'bullmq';
+import { Job, Worker } from 'bullmq';
 import { mock } from '@suites/doubles.jest';
 import { AxiosError, AxiosRequestHeaders, AxiosResponse } from 'axios';
 import { JwtModule } from '@nestjs/jwt';
 import { DataSource } from 'typeorm';
 import { OutboundQueueService } from './outbound-queue.service';
 import { MailerService } from '../mailer/mailer.service';
+import { DatabaseOutageService } from '../database-outage/database-outage.service';
+
+// A plain data object avoids the deep mock returning truthy mocks for missing properties
+const makeJob = (data: object) => {
+  const job = mock<Job>({ id: 'jobId', name: 'siebel' });
+  job.data = data;
+  return job;
+};
 
 describe('OutboundQueueWorker', () => {
   let outboundQueueWorker: OutboundQueueWorker;
-  let utilitiesService: UtilitiesService;
   let requestDBService: RequestDBService;
   let requestPreparerService: RequestPreparerService;
+  let mailerService: MailerService;
   let queue;
 
   const mockQueue: any = {
@@ -30,14 +37,19 @@ describe('OutboundQueueWorker', () => {
     process: jest.fn(),
     pause: jest.fn(),
     resume: jest.fn(),
+    rateLimit: jest.fn(),
+    client: Promise.resolve({
+      set: jest.fn().mockResolvedValue('OK'),
+      expire: jest.fn(),
+    }),
   };
 
   beforeEach(async () => {
     const module: TestingModule = await Test.createTestingModule({
       providers: [
+        DatabaseOutageService,
         OutboundQueueWorker,
         OutboundQueueService,
-        UtilitiesService,
         RequestPreparerService,
         {
           provide: getQueueToken('outbound'),
@@ -76,6 +88,7 @@ describe('OutboundQueueWorker', () => {
           useValue: {
             sendSuccess: jest.fn(),
             sendFail: jest.fn(),
+            sendAdminAlert: jest.fn(),
           },
         },
       ],
@@ -83,11 +96,11 @@ describe('OutboundQueueWorker', () => {
     }).compile();
 
     outboundQueueWorker = module.get<OutboundQueueWorker>(OutboundQueueWorker);
-    utilitiesService = module.get<UtilitiesService>(UtilitiesService);
     requestDBService = module.get<RequestDBService>(RequestDBService);
     requestPreparerService = module.get<RequestPreparerService>(
       RequestPreparerService,
     );
+    mailerService = module.get<MailerService>(MailerService);
     queue = module.get(getQueueToken('outbound'));
     jest.useFakeTimers();
   });
@@ -111,18 +124,32 @@ describe('OutboundQueueWorker', () => {
       expect(processSiebelSpy).toHaveBeenCalledTimes(1);
     });
 
-    it('should pause the queue on a blocking job', async () => {
-      const pauseSpy = jest.spyOn(queue, 'pause');
-      const resumeSpy = jest.spyOn(queue, 'resume');
-      const sleepSpy = jest
-        .spyOn(utilitiesService, 'sleep')
-        .mockResolvedValue(undefined);
-      const job = mock<Job>({ id: 'jobId', name: 'siebelBlockDelay' });
-      await outboundQueueWorker.process(job as unknown as Job);
-      expect(pauseSpy).toHaveBeenCalledTimes(1);
-      expect(resumeSpy).toHaveBeenCalledTimes(1);
-      expect(sleepSpy).toHaveBeenCalledTimes(1);
-      expect(sleepSpy).toHaveBeenCalledWith(2000);
+    it('should block the queue and alert the admin on a database connection error', async () => {
+      const job = mock<Job>({ id: 'jobId', name: 'siebel' });
+      jest.spyOn(outboundQueueWorker, 'processSiebel').mockRejectedValueOnce(
+        Object.assign(new Error('connect ECONNREFUSED'), {
+          code: 'ECONNREFUSED',
+        }),
+      );
+      const rateLimitSpy = jest.spyOn(queue, 'rateLimit');
+      await expect(
+        outboundQueueWorker.process(job as unknown as Job),
+      ).rejects.toHaveProperty('name', Worker.RateLimitError().name);
+      expect(rateLimitSpy).toHaveBeenCalledWith(300000);
+      expect(mailerService.sendAdminAlert).toHaveBeenCalledTimes(1);
+    });
+
+    it('should not block the queue on other errors', async () => {
+      const job = mock<Job>({ id: 'jobId', name: 'siebel' });
+      jest
+        .spyOn(outboundQueueWorker, 'processSiebel')
+        .mockRejectedValueOnce(new Error('bad data'));
+      const rateLimitSpy = jest.spyOn(queue, 'rateLimit');
+      await expect(
+        outboundQueueWorker.process(job as unknown as Job),
+      ).rejects.toHaveProperty('message', 'bad data');
+      expect(rateLimitSpy).not.toHaveBeenCalled();
+      expect(mailerService.sendAdminAlert).not.toHaveBeenCalled();
     });
 
     it('should throw error on invalid job type', async () => {
@@ -136,11 +163,7 @@ describe('OutboundQueueWorker', () => {
 
   describe('processSiebelTests', () => {
     it('should complete a job on upstream 200', async () => {
-      const job = mock<Job>({
-        id: 'jobId',
-        name: 'siebel',
-        data: { id: 'dbId' },
-      });
+      const job = makeJob({ id: 'dbId' });
       const req = Object.assign(new Request(), {
         httpMethod: 'POST',
         outboundUrl: 'sampleUrl',
@@ -165,12 +188,74 @@ describe('OutboundQueueWorker', () => {
       expect(requestSpy).toHaveBeenCalledWith(req);
     });
 
-    it('should process job on upstream non 503', async () => {
-      const job = mock<Job>({
-        id: 'jobId',
-        name: 'siebel',
-        data: { id: 'dbId' },
+    it('should record the upstream result before removing the request and emailing', async () => {
+      const job = makeJob({ id: 'dbId' });
+      const req = Object.assign(new Request(), { id: 'dbId', email: 'a@b.c' });
+      jest.spyOn(requestDBService, 'findOne').mockResolvedValueOnce(req);
+      jest
+        .spyOn(requestPreparerService, 'sendOutboundSiebelRequest')
+        .mockResolvedValueOnce({
+          status: 200,
+          data: { Id: '1' },
+        } as AxiosResponse);
+      const order: string[] = [];
+      (job.updateData as jest.Mock).mockImplementation(async () => {
+        order.push('record');
       });
+      jest.spyOn(requestDBService, 'remove').mockImplementation(async () => {
+        order.push('remove');
+      });
+      (mailerService.sendSuccess as jest.Mock).mockImplementation(async () => {
+        order.push('email');
+      });
+      await outboundQueueWorker.processSiebel(job as unknown as Job);
+      expect(job.updateData).toHaveBeenCalledWith({
+        id: 'dbId',
+        siebelResult: { status: 200, data: { Id: '1' } },
+      });
+      expect(order).toEqual(['record', 'remove', 'email']);
+    });
+
+    it('should not resend to Siebel on a retry after the upstream request succeeded', async () => {
+      const job = makeJob({
+        id: 'dbId',
+        siebelResult: { status: 200, data: { Id: '1' } },
+      });
+      const req = Object.assign(new Request(), { id: 'dbId', email: 'a@b.c' });
+      jest.spyOn(requestDBService, 'findOne').mockResolvedValueOnce(req);
+      const requestSpy = jest.spyOn(
+        requestPreparerService,
+        'sendOutboundSiebelRequest',
+      );
+      const dbRemoveSpy = jest
+        .spyOn(requestDBService, 'remove')
+        .mockResolvedValueOnce(undefined);
+      await outboundQueueWorker.processSiebel(job as unknown as Job);
+      expect(requestSpy).not.toHaveBeenCalled();
+      expect(job.updateData).not.toHaveBeenCalled();
+      expect(dbRemoveSpy).toHaveBeenCalledWith('dbId');
+      expect(mailerService.sendSuccess).toHaveBeenCalledWith('a@b.c', 'dbId', {
+        Id: '1',
+      });
+    });
+
+    it('should complete without resending if the request was already sent and removed', async () => {
+      const job = makeJob({
+        id: 'dbId',
+        siebelResult: { status: 200, data: {} },
+      });
+      jest.spyOn(requestDBService, 'findOne').mockResolvedValueOnce(null);
+      const requestSpy = jest.spyOn(
+        requestPreparerService,
+        'sendOutboundSiebelRequest',
+      );
+      await outboundQueueWorker.processSiebel(job as unknown as Job);
+      expect(requestSpy).not.toHaveBeenCalled();
+      expect(mailerService.sendSuccess).not.toHaveBeenCalled();
+    });
+
+    it('should process job on upstream status that is not 502, 503 or 504', async () => {
+      const job = makeJob({ id: 'dbId' });
       const req = Object.assign(new Request(), {
         httpMethod: 'POST',
         outboundUrl: 'sampleUrl',
@@ -196,14 +281,10 @@ describe('OutboundQueueWorker', () => {
       expect(requestSpy).toHaveBeenCalledWith(req);
     });
 
-    it.each([[503], [null]])(
-      'should fail on 503 or connection error',
+    it.each([[502], [503], [504], [null]])(
+      'should rate limit the queue on 502, 503, 504 or connection error',
       async (status) => {
-        const job = mock<Job>({
-          id: 'jobId',
-          name: 'siebel',
-          data: { id: 'dbId' },
-        });
+        const job = makeJob({ id: 'dbId' });
         const req = Object.assign(new Request(), {
           httpMethod: 'POST',
           outboundUrl: 'sampleUrl',
@@ -228,9 +309,12 @@ describe('OutboundQueueWorker', () => {
               },
             );
           });
+        const rateLimitSpy = jest.spyOn(queue, 'rateLimit');
         await expect(
           outboundQueueWorker.processSiebel(job as unknown as Job),
-        ).rejects.toHaveProperty('status', status);
+        ).rejects.toHaveProperty('name', Worker.RateLimitError().name);
+        expect(rateLimitSpy).toHaveBeenCalledTimes(1);
+        expect(rateLimitSpy).toHaveBeenCalledWith(2000);
         expect(dbFindSpy).toHaveBeenCalledTimes(1);
         expect(dbFindSpy).toHaveBeenCalledWith(job.data.id);
         expect(requestSpy).toHaveBeenCalledTimes(1);
@@ -238,12 +322,8 @@ describe('OutboundQueueWorker', () => {
       },
     );
 
-    it('should fail on token refresh error', async () => {
-      const job = mock<Job>({
-        id: 'jobId',
-        name: 'siebel',
-        data: { id: 'dbId' },
-      });
+    it('should fail the job without blocking the queue on a non-upstream error', async () => {
+      const job = makeJob({ id: 'dbId' });
       const req = Object.assign(new Request(), {
         httpMethod: 'POST',
         outboundUrl: 'sampleUrl',
@@ -256,9 +336,11 @@ describe('OutboundQueueWorker', () => {
         .mockImplementationOnce(async () => {
           throw new Error('Upstream auth failed');
         });
+      const rateLimitSpy = jest.spyOn(queue, 'rateLimit');
       await expect(
         outboundQueueWorker.processSiebel(job as unknown as Job),
       ).rejects.toHaveProperty('message', 'Upstream auth failed');
+      expect(rateLimitSpy).not.toHaveBeenCalled();
       expect(dbFindSpy).toHaveBeenCalledTimes(1);
       expect(dbFindSpy).toHaveBeenCalledWith(job.data.id);
       expect(requestSpy).toHaveBeenCalledTimes(1);
@@ -267,14 +349,30 @@ describe('OutboundQueueWorker', () => {
   });
 
   describe('onFailed tests', () => {
-    it(`should add a blocking job and change the current job's priority on job failure`, async () => {
-      const job = mock<Job>({ id: 'jobId', priority: 10000 });
-      const queueSpy = jest.spyOn(queue, 'add');
-      const jobSpy = jest.spyOn(job, 'changePriority');
-      await outboundQueueWorker.onFailed(job as unknown as Job);
-      expect(queueSpy).toHaveBeenCalledTimes(1);
-      expect(jobSpy).toHaveBeenCalledTimes(1);
-      expect(jobSpy).toHaveBeenCalledWith({ priority: 2 });
+    it('should not alert the admin while attempts remain', async () => {
+      const job = mock<Job>({ id: 'reqId' });
+      job.attemptsMade = 2;
+      job.opts = { attempts: 10 };
+      await outboundQueueWorker.onFailed(
+        job as unknown as Job,
+        new Error('transient'),
+      );
+      expect(mailerService.sendAdminAlert).not.toHaveBeenCalled();
+    });
+
+    it('should alert the admin once attempts are exhausted', async () => {
+      const job = mock<Job>({ id: 'reqId' });
+      job.attemptsMade = 10;
+      job.opts = { attempts: 10 };
+      await outboundQueueWorker.onFailed(
+        job as unknown as Job,
+        new Error('bad data'),
+      );
+      expect(mailerService.sendAdminAlert).toHaveBeenCalledTimes(1);
+      expect(mailerService.sendAdminAlert).toHaveBeenCalledWith(
+        expect.stringContaining('permanently failed'),
+        expect.stringContaining('reqId'),
+      );
     });
   });
 });
