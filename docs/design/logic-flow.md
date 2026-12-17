@@ -8,6 +8,8 @@ flowchart TD
  hookResponse[Webhook response initiatied]
  getHookData[Webhook data retrieved]
  restReceived[REST data received]
+ cdogsQueue[Waiting in CDOGS queue, only if a PDF is needed]
+ generatePdf[Generating PDF]
  outboundQueue[Waiting in outbound queue]
  tryUpstream[Trying upstream]
  upstreamSuccess[Upstream success]
@@ -18,6 +20,7 @@ flowchart TD
  dequeue[Dequeue]
  finish[End]
  hookReceived --> inboundQueue --> hookResponse --> getHookData --> outboundQueue
+ getHookData --> cdogsQueue --> generatePdf --> outboundQueue
  start --> hookReceived
  start --> restReceived --> outboundQueue --> tryUpstream
  tryUpstream --> upstreamSuccess --> notifySuccess --> dequeue --> finish

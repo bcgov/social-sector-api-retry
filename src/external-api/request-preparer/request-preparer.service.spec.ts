@@ -6,7 +6,7 @@ import { TokenRefresherService } from '../token-refresher/token-refresher.servic
 import { HttpService } from '@nestjs/axios';
 import { CACHE_MANAGER } from '@nestjs/cache-manager';
 import { getMockRes } from '@jest-mock/express';
-import { of } from 'rxjs';
+import { of, throwError } from 'rxjs';
 import {
   AxiosError,
   AxiosResponse,
@@ -19,6 +19,7 @@ describe('RequestPreparerService', () => {
   let service: RequestPreparerService;
   let httpService: HttpService;
   let tokenRefresherService: TokenRefresherService;
+  let cacheManager: { get: jest.Mock; set: jest.Mock };
   const { mockClear } = getMockRes();
 
   const eventBody = {
@@ -43,8 +44,8 @@ describe('RequestPreparerService', () => {
         {
           provide: CACHE_MANAGER,
           useValue: {
-            set: () => jest.fn(),
-            get: () => 'Bearer token',
+            set: jest.fn(),
+            get: jest.fn(() => 'Bearer token'),
           },
         },
         {
@@ -64,6 +65,11 @@ describe('RequestPreparerService', () => {
                 },
                 ['chefs.endpointUrls.getFormSubmission']:
                   '/endpointhere/formSubmissionId',
+                ['chefs.endpointUrls.getDocumentTemplates']:
+                  '/forms/formId/documentTemplates',
+                ['chefs.endpointUrls.getDocumentTemplate']:
+                  '/forms/formId/documentTemplates/documentTemplateId',
+                ['chefs.templateCacheTtlMs']: 300000,
                 ['chefs.endpointUrls.baseUrl']: 'http://baseurl',
               };
               return lookup[key];
@@ -78,6 +84,7 @@ describe('RequestPreparerService', () => {
     tokenRefresherService = module.get<TokenRefresherService>(
       TokenRefresherService,
     );
+    cacheManager = module.get(CACHE_MANAGER);
     mockClear();
   });
 
@@ -229,6 +236,120 @@ describe('RequestPreparerService', () => {
         }),
       ).rejects.toHaveProperty('message', unsupportedChefsFormTypeError);
       expect(spy).toHaveBeenCalledTimes(0);
+    });
+  });
+  describe('getFormDocumentTemplate tests', () => {
+    const base64 = 'dGVtcGxhdGU=';
+    // The shape CHEFS returns: a serialized Buffer whose bytes are the base64 text of the file
+    const bufferJson = (text: string) => ({
+      type: 'Buffer',
+      data: Array.from(Buffer.from(text)),
+    });
+    const listEntry = (template?: unknown) => ({
+      id: 'templateId',
+      formId: 'formId',
+      active: true,
+      filename: 'My Template.DOCX',
+      template,
+    });
+
+    beforeEach(() => {
+      cacheManager.get.mockResolvedValue(undefined);
+    });
+
+    it('returns the template from the list response, converted to base64, and caches it', async () => {
+      const getSpy = jest
+        .spyOn(httpService, 'get')
+        .mockReturnValueOnce(
+          of({ data: [listEntry(bufferJson(base64))] } as AxiosResponse),
+        );
+      const expected = {
+        id: 'templateId',
+        filename: 'My Template.DOCX',
+        fileType: 'docx',
+        templateBase64: base64,
+      };
+      await expect(service.getFormDocumentTemplate('formId')).resolves.toEqual(
+        expected,
+      );
+      expect(getSpy).toHaveBeenCalledTimes(1);
+      expect(getSpy).toHaveBeenCalledWith(
+        'http://baseurl/forms/formId/documentTemplates',
+        { auth: { username: 'formId', password: 'apiKey' } },
+      );
+      expect(cacheManager.set).toHaveBeenCalledWith(
+        'chefsDocumentTemplate:formId',
+        { template: expected },
+        300000,
+      );
+    });
+
+    it('does not call CHEFS when the template is cached, including a cached lack of template', async () => {
+      const getSpy = jest.spyOn(httpService, 'get');
+      cacheManager.get.mockResolvedValueOnce({ template: null });
+      await expect(
+        service.getFormDocumentTemplate('formId'),
+      ).resolves.toBeNull();
+      const cached = { id: 'id', fileType: 'docx' };
+      cacheManager.get.mockResolvedValueOnce({ template: cached });
+      await expect(service.getFormDocumentTemplate('formId')).resolves.toBe(
+        cached,
+      );
+      expect(getSpy).not.toHaveBeenCalled();
+    });
+
+    it('returns null and caches it when the form has no active template', async () => {
+      jest
+        .spyOn(httpService, 'get')
+        .mockReturnValueOnce(
+          of({ data: [{ ...listEntry(), active: false }] } as AxiosResponse),
+        );
+      await expect(
+        service.getFormDocumentTemplate('formId'),
+      ).resolves.toBeNull();
+      expect(cacheManager.set).toHaveBeenCalledWith(
+        'chefsDocumentTemplate:formId',
+        { template: null },
+        300000,
+      );
+    });
+
+    it('reads the template individually if the list response does not include it', async () => {
+      const getSpy = jest
+        .spyOn(httpService, 'get')
+        .mockReturnValueOnce(of({ data: [listEntry()] } as AxiosResponse))
+        .mockReturnValueOnce(
+          of({
+            data: { template: `data:application/x;base64,${base64}` },
+          } as AxiosResponse),
+        );
+      const result = await service.getFormDocumentTemplate('formId');
+      expect(result.templateBase64).toBe(base64);
+      expect(getSpy).toHaveBeenLastCalledWith(
+        'http://baseurl/forms/formId/documentTemplates/templateId',
+        { auth: { username: 'formId', password: 'apiKey' } },
+      );
+    });
+
+    it('does not cache errors', async () => {
+      jest
+        .spyOn(httpService, 'get')
+        .mockReturnValueOnce(throwError(() => new Error('CHEFS down')));
+      await expect(service.getFormDocumentTemplate('formId')).rejects.toThrow(
+        'CHEFS down',
+      );
+      expect(cacheManager.set).not.toHaveBeenCalled();
+    });
+
+    it('throws when the template has no usable content', async () => {
+      jest.spyOn(httpService, 'get').mockReturnValueOnce(
+        of({
+          data: [listEntry({ type: 'Buffer', data: [] })],
+        } as AxiosResponse),
+      );
+      await expect(service.getFormDocumentTemplate('formId')).rejects.toThrow(
+        'no usable content',
+      );
     });
   });
 });
