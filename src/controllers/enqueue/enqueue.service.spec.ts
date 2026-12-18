@@ -8,6 +8,7 @@ import { DataSource, TypeORMError } from 'typeorm';
 import { ConfigService } from '@nestjs/config';
 import { JwtModule } from '@nestjs/jwt';
 import { OutboundQueueService } from '../../helpers/outbound-queue/outbound-queue.service';
+import { CdogsQueueService } from '../../helpers/cdogs-queue/cdogs-queue.service';
 import { HttpMethod, UpstreamType } from '../../common/constants/enumerations';
 import { EnqueueEntity } from '../../entities/enqueue.entity';
 import { BadRequestException } from '@nestjs/common';
@@ -44,6 +45,10 @@ describe('EnqueueService', () => {
           },
         },
         { provide: OutboundQueueService, useValue: {} },
+        {
+          provide: CdogsQueueService,
+          useValue: { addRequestToCdogsQueue: jest.fn() },
+        },
       ],
       imports: [JwtModule.register({ global: true })],
     })

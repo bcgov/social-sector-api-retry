@@ -3,6 +3,7 @@ import { OutboundQueueModule } from './outbound-queue/outbound-queue.module';
 import { UtilitiesModule } from './utilities/utilities.module';
 import { MailerModule } from './mailer/mailer.module';
 import { InboundQueueModule } from './inbound-queue/inbound-queue.module';
+import { CdogsQueueWorkerModule } from './cdogs-queue/cdogs-queue-worker.module';
 
 @Module({
   imports: [
@@ -10,6 +11,7 @@ import { InboundQueueModule } from './inbound-queue/inbound-queue.module';
     UtilitiesModule,
     MailerModule,
     InboundQueueModule,
+    CdogsQueueWorkerModule,
   ],
   exports: [OutboundQueueModule, UtilitiesModule],
 })

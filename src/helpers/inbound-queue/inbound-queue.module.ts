@@ -11,7 +11,10 @@ import { HttpModule } from '@nestjs/axios';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { UtilitiesService } from '../utilities/utilities.service';
 import { MailerService } from '../mailer/mailer.service';
+import { DatabaseOutageService } from '../database-outage/database-outage.service';
 import { OutboundQueueModule } from '../outbound-queue/outbound-queue.module';
+import { NatsModule } from '../nats/nats.module';
+import { CdogsQueueModule } from '../cdogs-queue/cdogs-queue.module';
 
 @Module({
   imports: [
@@ -21,6 +24,8 @@ import { OutboundQueueModule } from '../outbound-queue/outbound-queue.module';
     TypeOrmModule.forFeature([Request]),
     HttpModule,
     OutboundQueueModule,
+    CdogsQueueModule,
+    NatsModule,
   ],
   providers: [
     InboundQueueService,
@@ -30,6 +35,7 @@ import { OutboundQueueModule } from '../outbound-queue/outbound-queue.module';
     RequestDBService,
     UtilitiesService,
     MailerService,
+    DatabaseOutageService,
     TokenRefresherService,
   ],
   exports: [BullModule, InboundQueueService, InboundQueueWorker],

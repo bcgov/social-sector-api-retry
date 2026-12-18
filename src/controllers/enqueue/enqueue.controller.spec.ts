@@ -5,6 +5,7 @@ import { JwtModule } from '@nestjs/jwt';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import { RequestDBService } from '../../db/request.service';
 import { OutboundQueueService } from '../../helpers/outbound-queue/outbound-queue.service';
+import { CdogsQueueService } from '../../helpers/cdogs-queue/cdogs-queue.service';
 import { UtilitiesService } from '../../helpers/utilities/utilities.service';
 import { DataSource } from 'typeorm';
 import { EnqueueService } from './enqueue.service';
@@ -42,6 +43,10 @@ describe('EnqueueController', () => {
           },
         },
         { provide: OutboundQueueService, useValue: {} },
+        {
+          provide: CdogsQueueService,
+          useValue: { addRequestToCdogsQueue: jest.fn() },
+        },
       ],
       imports: [JwtModule.register({ global: true })],
       controllers: [EnqueueController],

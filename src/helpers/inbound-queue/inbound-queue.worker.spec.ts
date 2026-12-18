@@ -10,13 +10,15 @@ import { Request } from '../../db/entities/request.entity';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import { RequestDBService } from '../../db/request.service';
 import { UtilitiesService } from '../utilities/utilities.service';
-import { Job, UnrecoverableError } from 'bullmq';
+import { Job, UnrecoverableError, Worker } from 'bullmq';
 import { mock } from '@suites/doubles.jest';
 import { AxiosError, AxiosRequestHeaders, AxiosResponse } from 'axios';
 import { JwtModule } from '@nestjs/jwt';
 import { DataSource } from 'typeorm';
 import { InboundQueueService } from './inbound-queue.service';
+import { NatsService } from '../nats/nats.service';
 import { MailerService } from '../mailer/mailer.service';
+import { DatabaseOutageService } from '../database-outage/database-outage.service';
 import {
   HttpMethod,
   MessageClass,
@@ -24,8 +26,14 @@ import {
   UpstreamType,
 } from '../../common/constants/enumerations';
 import { OutboundQueueService } from '../outbound-queue/outbound-queue.service';
+import { CdogsQueueService } from '../cdogs-queue/cdogs-queue.service';
 import {
+  cdogsSettingsKey,
+  chefsRetryWaitSeconds,
   CONTENT_TYPE,
+  exportedTemplateAttachmentProperty,
+  exportedTemplatePlaceholder,
+  insertExportedTemplateProperty,
   trustedIdirHeaderName,
   uniformResponseParamName,
 } from '../../common/constants/parameter-constants';
@@ -45,6 +53,11 @@ describe('InboundQueueWorker', () => {
     process: jest.fn(),
     pause: jest.fn(),
     resume: jest.fn(),
+    rateLimit: jest.fn(),
+    client: Promise.resolve({
+      set: jest.fn().mockResolvedValue('OK'),
+      expire: jest.fn(),
+    }),
   };
 
   const dynamicWebhookBody = {
@@ -118,9 +131,15 @@ describe('InboundQueueWorker', () => {
   beforeEach(async () => {
     const module: TestingModule = await Test.createTestingModule({
       providers: [
+        DatabaseOutageService,
         InboundQueueWorker,
         InboundQueueService,
+        { provide: NatsService, useValue: {} },
         OutboundQueueService,
+        {
+          provide: CdogsQueueService,
+          useValue: { addRequestToCdogsQueue: jest.fn() },
+        },
         UtilitiesService,
         RequestPreparerService,
         {
@@ -212,6 +231,25 @@ describe('InboundQueueWorker', () => {
         .mockResolvedValueOnce(undefined);
       await inboundQueueWorker.process(job as unknown as Job);
       expect(processSubmissionSpy).toHaveBeenCalledTimes(1);
+    });
+
+    it('should block the queue and alert the admin on a database connection error', async () => {
+      const job = mock<Job>({
+        id: 'jobId',
+        name: `${MessageClass.Submission}-${MessageType.Created}`,
+      });
+      jest
+        .spyOn(inboundQueueWorker, 'processFormSubmission')
+        .mockRejectedValueOnce(new Error('Connection terminated unexpectedly'));
+      const rateLimitSpy = jest
+        .spyOn(queue, 'rateLimit')
+        .mockImplementationOnce(async () => {});
+      const alertSpy = jest.spyOn(mailerService, 'sendAdminAlert');
+      await expect(
+        inboundQueueWorker.process(job as unknown as Job),
+      ).rejects.toHaveProperty('name', Worker.RateLimitError().name);
+      expect(rateLimitSpy).toHaveBeenCalledWith(300000);
+      expect(alertSpy).toHaveBeenCalledTimes(1);
     });
 
     it('should throw error on invalid job type', async () => {
@@ -777,6 +815,322 @@ describe('InboundQueueWorker', () => {
     });
   });
 
+  describe('CDOGS generation', () => {
+    const exportedTemplateComponent = {
+      key: 'AttachmentFile',
+      properties: {
+        jsonpath: 'Attachments[>Attachment Id',
+        [insertExportedTemplateProperty]: '',
+      },
+    };
+    const cdogsBody = (components: Array<object>) => ({
+      submission: {
+        confirmationId: 'ABC123',
+        submission: {
+          data: {
+            name: 'value',
+            userDataRetryApi: { username: 'u', email: 'e' },
+          },
+        },
+      },
+      version: {
+        formId: 'dynamic',
+        version: 2,
+        schema: {
+          components: [
+            { key: 'name', properties: { jsonpath: 'Name' } },
+            ...components,
+          ],
+        },
+      },
+    });
+    const template = {
+      id: 'templateId',
+      filename: 'template.docx',
+      fileType: 'docx',
+      templateBase64: 'dGVtcGxhdGU=',
+    };
+
+    it('should map the placeholder to the output path of a component with insertExportedTemplate', () => {
+      const result = inboundQueueWorker.formatDynamicForUpstream(
+        cdogsBody([exportedTemplateComponent]),
+        true,
+      );
+      expect(JSON.parse(result.body)).toEqual({
+        Name: 'value',
+        Attachments: [{ 'Attachment Id': exportedTemplatePlaceholder }],
+      });
+    });
+
+    describe('with other attachments in the body', () => {
+      const attachmentComponents = [
+        {
+          key: 'grid',
+          type: 'editgrid',
+          components: [
+            { key: 'fileName', properties: { jsonpath: 'Attachments[>Name' } },
+            { key: 'file', properties: { jsonpath: 'Attachments[>File' } },
+          ],
+        },
+        {
+          key: 'generatedName',
+          properties: {
+            jsonpath: 'Attachments[>Name',
+            [exportedTemplateAttachmentProperty]: '',
+          },
+        },
+        {
+          key: 'pdf',
+          properties: {
+            jsonpath: 'Attachments[>File',
+            [insertExportedTemplateProperty]: '',
+          },
+        },
+      ];
+      const withData = (components: Array<object>, data: object) => {
+        const body = cdogsBody(components);
+        Object.assign(body.submission.submission.data, data);
+        return body;
+      };
+
+      it('should append the generated attachment after the existing ones, leaving them untouched', () => {
+        const result = inboundQueueWorker.formatDynamicForUpstream(
+          withData(attachmentComponents, {
+            grid: [
+              { fileName: 'a', file: 'F1' },
+              { fileName: 'b', file: 'F2' },
+            ],
+            generatedName: 'Generated',
+          }),
+          true,
+        );
+        expect(JSON.parse(result.body).Attachments).toEqual([
+          { Name: 'a', File: 'F1' },
+          { Name: 'b', File: 'F2' },
+          { Name: 'Generated', File: exportedTemplatePlaceholder },
+        ]);
+      });
+
+      it('should make the generated attachment the only one when there are no others', () => {
+        const result = inboundQueueWorker.formatDynamicForUpstream(
+          withData(attachmentComponents, { generatedName: 'Generated' }),
+          true,
+        );
+        expect(JSON.parse(result.body).Attachments).toEqual([
+          { Name: 'Generated', File: exportedTemplatePlaceholder },
+        ]);
+      });
+
+      it.each([
+        [0, []],
+        [1, [{ Name: 'a', File: 'F1' }]],
+        [
+          3,
+          [
+            { Name: 'a', File: 'F1' },
+            { Name: 'b', File: 'F2' },
+            { Name: 'c', File: 'F3' },
+          ],
+        ],
+      ])(
+        'should append a single PDF component (no other attachment fields) after an Edit Grid with %s row(s)',
+        (_rowCount, rows) => {
+          const result = inboundQueueWorker.formatDynamicForUpstream(
+            withData([attachmentComponents[0], attachmentComponents[2]], {
+              grid: rows.map(({ Name, File }) => ({
+                fileName: Name,
+                file: File,
+              })),
+            }),
+            true,
+          );
+          expect(JSON.parse(result.body).Attachments).toEqual([
+            ...rows,
+            { File: exportedTemplatePlaceholder },
+          ]);
+        },
+      );
+
+      it('should append after an Edit Grid when the attachments array is under a base path', () => {
+        const withBasePath = (jsonpath: string) => ({
+          ...attachmentComponents[0],
+          components: (
+            attachmentComponents[0]['components'] as Array<object>
+          ).map((component) => ({
+            ...component,
+            properties: {
+              jsonpath: component['properties'].jsonpath.replace(
+                'Attachments[',
+                jsonpath,
+              ),
+            },
+          })),
+        });
+        const result = inboundQueueWorker.formatDynamicForUpstream(
+          withData(
+            [
+              { key: 'Base_Paths', properties: { bp: 'Msg>Attachments[' } },
+              withBasePath('$bp'),
+              {
+                key: 'pdf',
+                properties: {
+                  jsonpath: '$bp>File',
+                  [insertExportedTemplateProperty]: '',
+                },
+              },
+            ],
+            {
+              grid: [
+                { fileName: 'a', file: 'F1' },
+                { fileName: 'b', file: 'F2' },
+              ],
+            },
+          ),
+          true,
+        );
+        expect(JSON.parse(result.body).Msg.Attachments).toEqual([
+          { Name: 'a', File: 'F1' },
+          { Name: 'b', File: 'F2' },
+          { File: exportedTemplatePlaceholder },
+        ]);
+      });
+
+      it('should leave out the generated attachment fields when no PDF is generated, or there is no component for the PDF', () => {
+        const data = {
+          grid: [{ fileName: 'a', file: 'F1' }],
+          generatedName: 'Generated',
+        };
+        const expected = [{ Name: 'a', File: 'F1' }];
+        const noPdf = inboundQueueWorker.formatDynamicForUpstream(
+          withData(attachmentComponents, data),
+          false,
+        );
+        expect(JSON.parse(noPdf.body).Attachments).toEqual(expected);
+        const noPdfComponent = inboundQueueWorker.formatDynamicForUpstream(
+          withData(attachmentComponents.slice(0, 2), data),
+          true,
+        );
+        expect(JSON.parse(noPdfComponent.body).Attachments).toEqual(expected);
+      });
+    });
+
+    it('should leave out components with insertExportedTemplate when no PDF is generated', () => {
+      const result = inboundQueueWorker.formatDynamicForUpstream(
+        cdogsBody([exportedTemplateComponent]),
+      );
+      expect(JSON.parse(result.body)).toEqual({ Name: 'value' });
+    });
+
+    it.each([
+      ['true', true],
+      ['TRUE', true],
+      ['false', false],
+      [undefined, false],
+    ])(
+      'should read disableGeneration %s from a nested CDOGS settings component',
+      (value, expected) => {
+        const components = [
+          {
+            key: 'container',
+            components: [
+              {
+                key: cdogsSettingsKey,
+                properties: { disableGeneration: value },
+              },
+            ],
+          },
+        ];
+        expect(inboundQueueWorker.isCdogsGenerationDisabled(components)).toBe(
+          expected,
+        );
+      },
+    );
+
+    const processWithTemplate = async (
+      body: object,
+      templateResult: object | null,
+    ) => {
+      const job = mock<Job>({ id: 'formId', name: 'siebel' });
+      job.data = { meta: { formId: 'dynamic' } };
+      const req = Object.assign(new Request(), { id: 'dbId' });
+      jest
+        .spyOn(requestDBService, 'findOneByFormSubmissionId')
+        .mockResolvedValueOnce(req);
+      const dbUpdateSpy = jest
+        .spyOn(requestDBService, 'updateAndAddToQueue')
+        .mockResolvedValueOnce(req);
+      jest
+        .spyOn(requestPreparerService, 'getFormSubmissionPayload')
+        .mockResolvedValueOnce({ status: 200, data: body } as AxiosResponse);
+      const templateSpy = jest
+        .spyOn(requestPreparerService, 'getFormDocumentTemplate')
+        .mockResolvedValueOnce(templateResult as any);
+      await inboundQueueWorker.processFormSubmission(job as unknown as Job);
+      return { dbUpdateSpy, templateSpy };
+    };
+
+    it('should add the placeholder to the body sent to the queues when the form has a template', async () => {
+      const { dbUpdateSpy, templateSpy } = await processWithTemplate(
+        cdogsBody([exportedTemplateComponent]),
+        template,
+      );
+      expect(templateSpy).toHaveBeenCalledWith('dynamic');
+      expect(dbUpdateSpy.mock.calls[0][0]['body']).toContain(
+        exportedTemplatePlaceholder,
+      );
+    });
+
+    it('should not add the placeholder when the form has no template', async () => {
+      const { dbUpdateSpy } = await processWithTemplate(
+        cdogsBody([exportedTemplateComponent]),
+        null,
+      );
+      expect(dbUpdateSpy.mock.calls[0][0]['body']).not.toContain(
+        exportedTemplatePlaceholder,
+      );
+    });
+
+    it('should not fetch the template when generation is disabled for the form', async () => {
+      const { dbUpdateSpy, templateSpy } = await processWithTemplate(
+        cdogsBody([
+          exportedTemplateComponent,
+          {
+            key: cdogsSettingsKey,
+            properties: { disableGeneration: 'true' },
+          },
+        ]),
+        template,
+      );
+      expect(templateSpy).not.toHaveBeenCalled();
+      expect(dbUpdateSpy.mock.calls[0][0]['body']).not.toContain(
+        exportedTemplatePlaceholder,
+      );
+    });
+
+    it('should rate limit the queue without persisting anything when CHEFS is unavailable for the template', async () => {
+      const job = mock<Job>({ id: 'formId', name: 'siebel' });
+      job.data = { param: 'value' };
+      jest
+        .spyOn(requestPreparerService, 'getFormSubmissionPayload')
+        .mockResolvedValueOnce({
+          status: 200,
+          data: cdogsBody([exportedTemplateComponent]),
+        } as AxiosResponse);
+      jest
+        .spyOn(requestPreparerService, 'getFormDocumentTemplate')
+        .mockRejectedValueOnce(new AxiosError('Unavailable'));
+      const dbCreateSpy = jest.spyOn(requestDBService, 'createWebhookEntry');
+      const rateLimitSpy = jest
+        .spyOn(queue, 'rateLimit')
+        .mockImplementationOnce(async () => {});
+      await expect(
+        inboundQueueWorker.processFormSubmission(job as unknown as Job),
+      ).rejects.toHaveProperty('name', Worker.RateLimitError().name);
+      expect(rateLimitSpy).toHaveBeenCalledWith(chefsRetryWaitSeconds * 1000);
+      expect(dbCreateSpy).not.toHaveBeenCalled();
+    });
+  });
+
   describe('processFormSubmission', () => {
     it('should complete a job on upstream 200', async () => {
       const job = mock<Job>({
@@ -809,7 +1163,7 @@ describe('InboundQueueWorker', () => {
     });
 
     it.each([[{}], [{ 'retry-after': '13' }]])(
-      'should pause queue on upstream 429 without persisting anything',
+      'should rate limit queue on upstream 429 without persisting anything',
       async (headers) => {
         const job = mock<Job>({
           id: 'formId',
@@ -838,23 +1192,57 @@ describe('InboundQueueWorker', () => {
               },
             );
           });
-        const pauseSpy = jest
-          .spyOn(queue, 'pause')
-          .mockImplementationOnce(async () => {});
-        const resumeSpy = jest
-          .spyOn(queue, 'resume')
+        const rateLimitSpy = jest
+          .spyOn(queue, 'rateLimit')
           .mockImplementationOnce(async () => {});
         await expect(
           inboundQueueWorker.processFormSubmission(job as unknown as Job),
-        ).rejects.toThrow();
+        ).rejects.toHaveProperty('name', Worker.RateLimitError().name);
         expect(requestSpy).toHaveBeenCalledTimes(1);
         expect(requestSpy).toHaveBeenCalledWith({ param: 'value' });
         // nothing is persisted before the submission is successfully fetched and approved
         expect(dbFindSpy).toHaveBeenCalledTimes(0);
         expect(dbCreateSpy).toHaveBeenCalledTimes(0);
-        expect(pauseSpy).toHaveBeenCalledTimes(1);
-        jest.advanceTimersToNextTimer();
-        expect(resumeSpy).toHaveBeenCalledTimes(1);
+        expect(rateLimitSpy).toHaveBeenCalledTimes(1);
+        expect(rateLimitSpy).toHaveBeenCalledWith(
+          headers['retry-after'] ? 13000 : chefsRetryWaitSeconds * 1000,
+        );
+      },
+    );
+
+    it.each([[503], [502], [504], [undefined]])(
+      'should rate limit queue when CHEFS is unavailable (status %s)',
+      async (status) => {
+        const job = mock<Job>({ id: 'formId', name: 'siebel' });
+        job.data = { param: 'value' };
+        const dbCreateSpy = jest.spyOn(requestDBService, 'createWebhookEntry');
+        jest
+          .spyOn(requestPreparerService, 'getFormSubmissionPayload')
+          .mockImplementationOnce(async () => {
+            throw new AxiosError(
+              'Unavailable',
+              undefined,
+              undefined,
+              undefined,
+              status
+                ? {
+                    status,
+                    statusText: 'Unavailable',
+                    data: {},
+                    headers: {},
+                    config: { headers: {} as AxiosRequestHeaders },
+                  }
+                : undefined,
+            );
+          });
+        const rateLimitSpy = jest
+          .spyOn(queue, 'rateLimit')
+          .mockImplementationOnce(async () => {});
+        await expect(
+          inboundQueueWorker.processFormSubmission(job as unknown as Job),
+        ).rejects.toHaveProperty('name', Worker.RateLimitError().name);
+        expect(rateLimitSpy).toHaveBeenCalledWith(chefsRetryWaitSeconds * 1000);
+        expect(dbCreateSpy).toHaveBeenCalledTimes(0);
       },
     );
 
@@ -880,9 +1268,11 @@ describe('InboundQueueWorker', () => {
             config: { headers: {} as AxiosRequestHeaders },
           });
         });
+      const rateLimitSpy = jest.spyOn(queue, 'rateLimit');
       await expect(
         inboundQueueWorker.processFormSubmission(job as unknown as Job),
-      ).rejects.toThrow();
+      ).rejects.toHaveProperty('name', 'AxiosError');
+      expect(rateLimitSpy).not.toHaveBeenCalled();
       expect(requestSpy).toHaveBeenCalledTimes(1);
       expect(requestSpy).toHaveBeenCalledWith({ param: 'value' });
       expect(dbFindSpy).toHaveBeenCalledTimes(0);

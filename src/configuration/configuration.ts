@@ -38,9 +38,10 @@ export default () => {
       },
       queueOptions: {
         retryDelayMs:
-          Number.parseInt(process.env.SIEBEL_RETRY_DELAY_MS) ?? 900000,
+          Number.parseInt(process.env.SIEBEL_RETRY_DELAY_MS) || 900000,
         backoffDelayMs:
-          Number.parseInt(process.env.SIEBEL_BACKOFF_DELAY_MS) ?? 30000,
+          Number.parseInt(process.env.SIEBEL_BACKOFF_DELAY_MS) || 30000,
+        maxAttempts: Number.parseInt(process.env.SIEBEL_MAX_ATTEMPTS) || 10,
       },
     },
     authorizedUrls: {
@@ -56,6 +57,19 @@ export default () => {
       pool: process.env.MAIL_POOL_CONNECTION === 'true',
       sender: process.env.MAIL_SOURCE_SENDER_ADDRESS,
       adminAddress: process.env.MAIL_ADMIN_TARGET_ADDRESS,
+    },
+    cdogs: {
+      baseUrl: process.env.CDOGS_BASE_URL,
+      accessTokenUrl: process.env.CDOGS_ACCESS_TOKEN_URL,
+      clientId: process.env.CDOGS_CLIENT_ID,
+      clientSecret: process.env.CDOGS_CLIENT_SECRET,
+      queueOptions: {
+        retryDelayMs:
+          Number.parseInt(process.env.CDOGS_RETRY_DELAY_MS) || 300000,
+        backoffDelayMs:
+          Number.parseInt(process.env.CDOGS_BACKOFF_DELAY_MS) || 30000,
+        maxAttempts: Number.parseInt(process.env.CDOGS_MAX_ATTEMPTS) || 10,
+      },
     },
     nats: {
       filterSubjects: getFilterSubjects(formConfigs),
@@ -77,7 +91,16 @@ export default () => {
       endpointUrls: {
         baseUrl: process.env.CHEFS_BASE_URL,
         getFormSubmission: process.env.CHEFS_GET_FORM_SUBMISSION_ENDPOINT,
+        // 'formId' and 'documentTemplateId' are replaced with the actual ids
+        getDocumentTemplates:
+          process.env.CHEFS_GET_DOCUMENT_TEMPLATES_ENDPOINT ??
+          '/forms/formId/documentTemplates',
+        getDocumentTemplate:
+          process.env.CHEFS_GET_DOCUMENT_TEMPLATE_ENDPOINT ??
+          '/forms/formId/documentTemplates/documentTemplateId',
       },
+      templateCacheTtlMs:
+        Number.parseInt(process.env.CHEFS_TEMPLATE_CACHE_TTL_MS) || 300000,
     },
   };
 };
